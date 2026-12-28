@@ -816,11 +816,13 @@ class ProtobufClient:
 
         account_id = self.confirmed_steam_id - self._ACCOUNT_ID_MASK
         licenses_by_package: Dict[str, SteamLicense] = {}
+        expired_packages = []
 
         for license in message.licenses:
             # license.type 1024 = free games
-            # license.flags 520 = unidentified trash entries (games which are not owned nor are free)
+            # license.flags 520 = expired (8) and region restriction expired (512): neither owned nor free
             if int(license.flags) == 520:
+                expired_packages.append(license.package_id)
                 continue
 
             if license.package_id == 0:
@@ -837,6 +839,8 @@ class ProtobufClient:
                     shared=shared,
                 )
 
+        if expired_packages:
+            logger.info("Skipped %d expired license(s), packages: %s", len(expired_packages), expired_packages)
         await self.license_import_handler(list(licenses_by_package.values()))
 
     async def _process_product_info_response(self, body):

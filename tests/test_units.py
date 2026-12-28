@@ -14,6 +14,7 @@ import vdf
 
 import client
 import plugin
+import settings
 from galaxy.api import jsonrpc
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
@@ -219,6 +220,32 @@ class LogPrivacyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<1 items>", text)
         self.assertIn("'game_id': '400'", text)
         self.assertIn(b"Alyx", writer.write.call_args_list[0].args[0])  # Galaxy still gets everything
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}))
+        self.path = settings.settings_path()
+
+    def test_creates_file_with_defaults(self):
+        self.assertEqual(settings.Settings(import_demos=False), settings.load_settings())
+        text = self.path.read_text()
+        self.path.write_text(text.replace("import_demos = no", "import_demos = yes"), encoding="utf-8-sig")
+        self.assertTrue(settings.load_settings().import_demos)
+        self.assertIn("yes", self.path.read_text())
+
+    def test_damaged_file_means_defaults(self):
+        self.path.parent.mkdir(parents=True)
+        for text in ("", "nonsense", "[steam]\nimport_demos = maybe", "[other]\nx = 1", "import_demos = yes"):
+            self.path.write_text(text)
+            self.assertEqual(settings.Settings(), settings.load_settings())
+        self.path.write_bytes(b"\xff\xfe\x00")
+        self.assertEqual(settings.Settings(), settings.load_settings())
+
+    def test_unusable_location(self):
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            self.assertEqual(settings.Settings(), settings.load_settings())
 
 
 class CredentialStorageTest(unittest.TestCase):

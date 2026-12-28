@@ -4,6 +4,15 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.4.0-64bit
+
+### Added for Version 2.4.0-64bit
+
+- **Demos and playtests:** Can be imported by setting `import_demos = yes` in the new settings file. Off by default. See the README.
+- **Skipped items in the log:** Each library import logs how many items of each type were skipped, with the app IDs of everything except tools, soundtracks and videos. Expired licenses are listed too.
+
+---
+
 ## Version 2.3.1-64bit
 
 First version with fixes from a test with a real Steam account.
