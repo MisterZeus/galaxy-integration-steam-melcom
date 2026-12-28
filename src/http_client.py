@@ -37,7 +37,8 @@ class HttpClient:
                 body = response.read(MAX_RESPONSE_BYTES)
         except urllib.error.HTTPError as error:
             error.close()
-            raise self._translate_status(error.code) from error
+            errors = {401: AccessDenied, 403: AccessDenied, 429: TooManyRequests, 503: BackendNotAvailable}
+            raise errors.get(error.code, BackendError if error.code >= 500 else UnknownError)() from error
         except TimeoutError as error:
             raise BackendTimeout() from error
         except urllib.error.URLError as error:
@@ -52,15 +53,3 @@ class HttpClient:
         except ValueError as error:
             logger.warning("Response from %s is not valid JSON", url)
             raise UnknownBackendResponse() from error
-
-    @staticmethod
-    def _translate_status(status: int) -> Exception:
-        if status in (401, 403):
-            return AccessDenied()
-        if status == 429:
-            return TooManyRequests()
-        if status == 503:
-            return BackendNotAvailable()
-        if status >= 500:
-            return BackendError()
-        return UnknownError()

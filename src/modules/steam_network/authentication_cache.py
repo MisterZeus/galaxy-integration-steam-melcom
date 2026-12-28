@@ -15,26 +15,7 @@ class AuthenticationCache:
     def two_factor_allowed_methods(self) -> List[Tuple[TwoFactorMethod, str]]:
         return self._two_factor_allowed_methods
 
-    #provides a priority for our list based on two factor method
-    def _auth_priority(self, methodPair : Tuple[TwoFactorMethod, str]) -> int:
-        method, _ = methodPair
-        if (method == TwoFactorMethod.Unknown):
-            return 0
-        elif (method == TwoFactorMethod.Nothing):
-            return 1
-        elif (method == TwoFactorMethod.EmailCode):
-            return 2
-        elif (method == TwoFactorMethod.PhoneCode):
-            return 3
-        elif (method == TwoFactorMethod.PhoneConfirm):
-            return 4
-        else:
-            return -1
-
     def update_authentication_cache(self, two_factor_dict: Dict[TwoFactorMethod, str]):
-        self._two_factor_allowed_methods = []
-        for (key, value) in two_factor_dict.items():
-            self._two_factor_allowed_methods.append((key, value))
-
-        self._two_factor_allowed_methods.sort(key=self._auth_priority, reverse=True)
-
+        preferred = (TwoFactorMethod.PhoneConfirm, TwoFactorMethod.PhoneCode, TwoFactorMethod.EmailCode,
+                     TwoFactorMethod.Nothing, TwoFactorMethod.Unknown)
+        self._two_factor_allowed_methods = sorted(two_factor_dict.items(), key=lambda pair: preferred.index(pair[0]))

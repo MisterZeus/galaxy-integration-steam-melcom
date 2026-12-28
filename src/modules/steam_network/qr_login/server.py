@@ -6,14 +6,11 @@ it, and it only ever serves the code: never a password or a login token.
 """
 import asyncio
 import json
-import logging
 import pathlib
 import secrets
 from typing import Dict, Optional, Tuple
 
 from ..qr_code import to_svg
-
-logger = logging.getLogger(__name__)
 
 _PAGE = pathlib.Path(__file__).with_name("page.html")
 _REQUEST_TIMEOUT_SECONDS = 5

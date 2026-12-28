@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Optional, Set
+from typing import Collection, Dict, FrozenSet, Iterable, List, Optional, Set
 import json
 import logging
 import time
@@ -89,16 +89,13 @@ class GamesCache(ProtoCache):
             if license_.change_number != change_number:
                 license_.change_number = change_number
                 license_.parsed = False
-            if refresh_all or not self._is_resolved(license_):
+            if refresh_all or not license_.parsed or not license_.app_ids <= self._apps.keys():
                 to_request.append(item)
 
         self._pending_packages = {str(item.license.package_id) for item in to_request}
         self._pending_apps = set()
         self._update_ready_state()
         return to_request
-
-    def _is_resolved(self, license_: License) -> bool:
-        return license_.parsed and all(appid in self._apps for appid in license_.app_ids)
 
     def set_package_apps(self, package_id: str, app_ids: Iterable[str]) -> List[str]:
         """Store what a package contains and return the apps whose details must be requested."""
@@ -219,9 +216,24 @@ class GamesCache(ProtoCache):
             cache = json.loads(persistent_cache)
             version = cache.get("version")
             if version == self._VERSION:
-                self._load_current(cache)
+                self._licenses = {
+                    package_id: License(package_id, bool(shared), change_number, bool(parsed), set(app_ids))
+                    for package_id, shared, change_number, parsed, app_ids in cache["licenses"]
+                }
+                self._apps = {row[0]: App(*row) for row in cache["apps"]}
+                self._refreshed_at = float(cache["refreshed_at"])
             elif version == self._LEGACY_VERSION:
-                self._load_legacy(json.loads(cache["licenses"]))
+                # The cache of plugin 2.1.12 and earlier. It has no change numbers, so all is requested once more.
+                cache = json.loads(cache["licenses"])
+                self._licenses = {
+                    str(l["package_id"]): License(str(l["package_id"]), bool(l["shared"]), app_ids=set(map(str, l["app_ids"])))
+                    for l in cache["licenses"]
+                }
+                self._apps = {
+                    str(a["appid"]): App(
+                        str(a["appid"]), a["title"], a["type"], str(a["parent"]) if a["parent"] is not None else None)
+                    for a in cache["apps"].values()
+                }
             else:
                 logger.info("Unknown games cache version %s, starting with an empty cache", version)
                 return
@@ -230,23 +242,3 @@ class GamesCache(ProtoCache):
             self._licenses, self._apps, self._refreshed_at = {}, {}, 0.0
             return
         logger.info("Loaded %d packages and %d apps from cache", len(self._licenses), len(self._apps))
-
-    def _load_current(self, cache: Dict[str, Any]):
-        self._licenses = {
-            package_id: License(package_id, bool(shared), change_number, bool(parsed), set(app_ids))
-            for package_id, shared, change_number, parsed, app_ids in cache["licenses"]
-        }
-        self._apps = {row[0]: App(*row) for row in cache["apps"]}
-        self._refreshed_at = float(cache["refreshed_at"])
-
-    def _load_legacy(self, cache: Dict[str, Any]):
-        """Read the cache of plugin 2.1.12 and earlier. It has no change numbers, so all is requested once more."""
-        self._licenses = {
-            str(l["package_id"]): License(str(l["package_id"]), bool(l["shared"]), app_ids=set(map(str, l["app_ids"])))
-            for l in cache["licenses"]
-        }
-        self._apps = {
-            str(a["appid"]): App(
-                str(a["appid"]), a["title"], a["type"], str(a["parent"]) if a["parent"] is not None else None)
-            for a in cache["apps"].values()
-        }

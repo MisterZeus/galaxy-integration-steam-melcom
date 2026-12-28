@@ -83,7 +83,14 @@ class StatusReporter:
     # what happened
 
     def started(self, version: str):
-        self._trim()
+        path = status_path()
+        try:
+            if path is not None and path.exists():
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                if len(lines) > KEEP_LINES:
+                    path.write_text("".join(lines[-KEEP_LINES:]), encoding="utf-8")
+        except OSError as error:
+            logger.warning("Cannot shorten the status file: %s", type(error).__name__)
         self._log(f"Steam plugin {version} started")
 
     def login_unlocked(self):
@@ -188,13 +195,3 @@ class StatusReporter:
         except OSError as error:
             self._can_write = False
             logger.warning("Cannot write the status file: %s", type(error).__name__)
-
-    def _trim(self):
-        path = status_path()
-        try:
-            if path is not None and path.exists():
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-                if len(lines) > KEEP_LINES:
-                    path.write_text("".join(lines[-KEEP_LINES:]), encoding="utf-8")
-        except OSError as error:
-            logger.warning("Cannot shorten the status file: %s", type(error).__name__)
