@@ -4,6 +4,36 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.2.0-64bit
+
+First version of this fork. **You need to sign in to Steam once more after updating from 2.1.12 or earlier.**
+
+### Fixed for Version 2.2.0-64bit
+
+- **Lost connections:** The plugin logs in again after Steam drops the connection, and repeats imports that were cut off. Before, it reconnected without logging in. Repeated failures wait longer each time (20 seconds up to 5 minutes).
+- **First login on a busy server:** A login step that a server turns away is repeated on the next server instead of timing out.
+- **Signing in again:** Galaxy is told when Steam rejects the saved login, and a new sign-in replaces the old session.
+- **Libraries stuck on "not ready":** Packages and apps that Steam won't describe no longer hold up the import for 90 seconds. One unreadable item no longer breaks the rest.
+- **Reload after every purchase:** Only new and changed packages are requested. Everything is refreshed every 30 days.
+- **Family Sharing:** A newly borrowed game is no longer added as an owned game.
+- **Late requests:** Play times, collections and achievement retries are sent at once. On a quiet connection they waited up to 10 seconds.
+- **Collections:** An import no longer hangs forever when Steam doesn't answer.
+- **Cache saves:** The 5-second pause between saves works. Before, the cache could be saved every second.
+
+### Changed for Version 2.2.0-64bit
+
+- **Achievements appear per game** instead of after the whole batch. The 10-minute limit is gone; an import only gives up when nothing arrives for 5 minutes.
+- **Only games played since the last sync** have their achievements requested again. Every game is checked at least once every two weeks.
+- **DLCs are not queried for achievements,** because Steam keeps those in the main game.
+- **Faster library import:** No more pause for every license, and only the needed fields of Steam's app data are read.
+- **Safer saved login:** Windows' own encryption (DPAPI) protects it. The key is no longer stored next to it. On other systems the login is not saved.
+- **Private logs:** Names and IDs of friends, the machine ID and the full game list are no longer logged.
+- **Smaller download:** Removed `aiohttp`, `aiohappyeyeballs`, `aiosignal`, `attrs`, `frozenlist`, `multidict`, `propcache`, `yarl`, `idna`, `dataclasses_json`, `marshmallow`, `typing_inspect`, `mypy_extensions`, `typing_extensions`, `packaging`, `rsa`, `pyasn1`, `cryptography`, `cffi` and `pycparser`.
+- **Current `websockets` interface** instead of the deprecated `legacy` one.
+- **Complete repository:** The `modules` folder is included, with tests that run against a simulated Steam server.
+
+---
+
 ## Version 2.1.12-64bit
 
 ### Added for Version 2.1.12-64bit
