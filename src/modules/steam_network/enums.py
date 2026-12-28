@@ -1,7 +1,6 @@
 from typing import Optional, Dict, Tuple, TypeVar, Union
 import enum
 
-import yarl
 import urllib.parse
 
 import os
@@ -15,7 +14,7 @@ from pprint import pformat
 from google.protobuf.internal.enum_type_wrapper import EnumTypeWrapper
 
 #a constant. this is the path to the current directory, as a uri. this typically means adding file:/// to the beginning
-DIRNAME = yarl.URL(pathlib.Path(os.path.dirname(os.path.realpath(__file__))).as_uri())
+DIRNAME = pathlib.Path(os.path.dirname(os.path.realpath(__file__))).as_uri()
 #another constant. the path to "index.html" relative to the current directory.
 WEBPAGE_RELATIVE_PATH = r'/custom_login/index.html'
 
@@ -69,7 +68,7 @@ class DisplayUriHelper(enum.Enum):
         #it also escapes any characters that HTTP does not like, which is why we aren't doing it manually. 
         args : Dict[str, str] = {}
         #the path to index.html, with a question and a placeholder for all the url parameters. 
-        result : str = str(DIRNAME) + WEBPAGE_RELATIVE_PATH + "?"
+        result : str = DIRNAME + WEBPAGE_RELATIVE_PATH + "?"
         args = self._add_view(args)
         args = self._get_errored(args, errored, False)
 

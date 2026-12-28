@@ -1,8 +1,7 @@
 import logging
 from typing import List, AsyncGenerator, Dict
 import time
-
-import yarl
+from urllib.parse import urlsplit
 
 from .steam_http_client import SteamHttpClient
 
@@ -24,7 +23,7 @@ class WebSocketList:
     
     @staticmethod 
     def __host_name(url: str) -> HostName:
-        host = yarl.URL(url).host
+        host = urlsplit(url).hostname
         if host is None:
             raise ValueError(f"WebSocket URL does not contain a host: {url}")
         return host

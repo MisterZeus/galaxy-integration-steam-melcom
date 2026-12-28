@@ -1,12 +1,12 @@
 import asyncio
 import logging
-import os
 from typing import Any, Callable, List, TYPE_CHECKING, Optional, Tuple, Dict
+
+from galaxy.api.errors import BackendTimeout
 
 from .steam_public_key import SteamPublicKey
 from .steam_auth_polling_data import SteamPollingData
 
-from .utils import get_os, translate_error
 
 from asyncio import Future
 from .local_machine_cache import LocalMachineCache
@@ -23,8 +23,6 @@ from .enums import TwoFactorMethod, UserActionRequired, to_TwoFactorWithMessage,
 from .utils import get_os, translate_error
 from .machine_id import machine_id
 
-from rsa import PublicKey
-
 from .protocol.messages.steammessages_auth_pb2 import (
     CAuthentication_BeginAuthSessionViaCredentials_Response,  # pyright: ignore[reportAttributeAccessIssue]
     CAuthentication_PollAuthSessionStatus_Response,  # pyright: ignore[reportAttributeAccessIssue]
@@ -38,6 +36,7 @@ from .protocol.messages.steammessages_player_pb2 import (
 
 logger = logging.getLogger(__name__)
 PICS_PACKAGE_BATCH_SIZE = 1000
+COLLECTIONS_TIMEOUT = 60
 
 class ProtocolClient:
     _STATUS_FLAG = 1106
@@ -55,6 +54,14 @@ class ProtocolClient:
         used_server_cell_id : int,
     ):
         #all of this is being refactored away (eventually), so i'm not bothering type hinting this shit. 
+        self._friends_cache : FriendsCache = friends_cache
+        self._games_cache : GamesCache = games_cache
+        self._translations_cache: Dict[int, Optional[Any]] = translations_cache
+        self._stats_cache : StatsCache = stats_cache
+        self._authentication_cache : AuthenticationCache = authentication_cache
+        self._user_info_cache : UserInfoCache = user_info_cache
+        self._times_cache : TimesCache = times_cache
+
         self._protobuf_client = ProtobufClient(socket)
         #new auth
         self._protobuf_client.rsa_handler = self._rsa_handler
@@ -68,8 +75,10 @@ class ProtocolClient:
         self._protobuf_client.relationship_handler = self._relationship_handler
         self._protobuf_client.user_info_handler = self._user_info_handler
         self._protobuf_client.user_nicknames_handler = self._user_nicknames_handler
-        self._protobuf_client.app_info_handler = self._app_info_handler
-        self._protobuf_client.package_info_handler = self._package_info_handler
+        self._protobuf_client.app_info_handler = self._games_cache.set_app
+        self._protobuf_client.app_unavailable_handler = self._games_cache.skip_app
+        self._protobuf_client.package_info_handler = self._games_cache.set_package_apps
+        self._protobuf_client.package_unavailable_handler = self._games_cache.skip_package
         self._protobuf_client.license_import_handler = self._license_import_handler
         self._protobuf_client.translations_handler = self._translations_handler
         self._protobuf_client.user_achievements_handler = self._user_achievements_handler
@@ -78,13 +87,6 @@ class ProtocolClient:
         self._protobuf_client.times_handler = self._times_handler
         self._protobuf_client.times_import_finished_handler = self._times_import_finished_handler
 
-        self._friends_cache : FriendsCache = friends_cache
-        self._games_cache : GamesCache = games_cache
-        self._translations_cache: Dict[int, Optional[Any]] = translations_cache
-        self._stats_cache : StatsCache = stats_cache
-        self._authentication_cache : AuthenticationCache = authentication_cache
-        self._user_info_cache : UserInfoCache = user_info_cache
-        self._times_cache : TimesCache = times_cache
         self._auth_lost_handler = None
         self._rsa_future: Optional[Future] = None
         self._login_future: Optional[Future] = None
@@ -141,7 +143,7 @@ class ProtocolClient:
         logger.info("In Protocol_Client RSA Handler")
         spk = None
         if (result == EResult.OK):
-            spk = SteamPublicKey(PublicKey(mod, exp), timestamp)
+            spk = SteamPublicKey(mod, exp, timestamp)
         else:
             pass #probably should get the EResult for bad username separetely from the else, but for now this will work. 
         if self._rsa_future is not None:
@@ -304,35 +306,28 @@ class ProtocolClient:
             raise translate_error(result)
 
     async def import_game_stats(self, game_ids):
-        await self.cancel_game_stats_import()
+        already_requested = self._protobuf_client.requested_achievements()
         for game_id in game_ids:
+            if game_id in already_requested:
+                continue
             self._user_achievements.pop(game_id, None)
             self._game_achievement_schemas.pop(game_id, None)
-            self._protobuf_client.job_list.append({
-                "job_name": "import_game_stats", "game_id": game_id,
-                "generation": self._protobuf_client._achievement_generation,
-            })
-        #pass
-
-    async def cancel_game_stats_import(self):
-        await self._protobuf_client.cancel_game_stats_import()
-        self._user_achievements.clear()
-        self._game_achievement_schemas.clear()
+            self._protobuf_client.queue_job({"job_name": "import_game_stats", "game_id": game_id})
 
     async def import_game_times(self):
-        self._protobuf_client.job_list.insert(0, {"job_name": "import_game_times"})
-        #pass
+        self._protobuf_client.queue_job({"job_name": "import_game_times"}, urgent=True)
 
     async def retrieve_collections(self):
-        self._protobuf_client.job_list.insert(0, {"job_name": "import_collections"})
-        await self._protobuf_client.collections['event'].wait()
-        collections = self._protobuf_client.collections['collections'].copy()
-        self._protobuf_client.collections['event'].clear()
+        event = self._protobuf_client.collections['event']
+        event.clear()
         self._protobuf_client.collections['collections'] = dict()
-        return collections
-        #return {}
-
-
+        self._protobuf_client.queue_job({"job_name": "import_collections"}, urgent=True)
+        try:
+            async with asyncio.timeout(COLLECTIONS_TIMEOUT):
+                await event.wait()
+        except TimeoutError:
+            raise BackendTimeout()
+        return self._protobuf_client.collections['collections'].copy()
 
     async def _log_off_handler(self, result):
         logger.warning("Logged off, result: %d", result)
@@ -340,7 +335,7 @@ class ProtocolClient:
             await self._auth_lost_handler(translate_error(result))
 
     async def _relationship_handler(self, incremental, friends):
-        logger.info(f"Received relationships: incremental={incremental}, friends={friends}")
+        logger.info("Received %d relationships (incremental: %s)", len(friends), incremental)
         initial_friends = []
         new_friends = []
         for user_id, relationship in friends.items():
@@ -366,64 +361,18 @@ class ProtocolClient:
             await self._protobuf_client.get_user_infos(new_friends, self._STATUS_FLAG)
 
     async def _user_info_handler(self, user_id, user_info):
-        logger.info(f"Received user info: user_id={user_id}, user_info={user_info}")
         await self._friends_cache.update(user_id, user_info)
 
     async def _user_nicknames_handler(self, nicknames):
-        logger.info(f"Received user nicknames {nicknames}")
+        logger.info("Received %d nicknames", len(nicknames))
         self._friends_cache.update_nicknames(nicknames)
 
     async def _license_import_handler(self, steam_licenses: List[SteamLicense]):
-        logger.info('Handling %d user licenses', len(steam_licenses))
-        resolved_packages = self._games_cache.get_resolved_packages()
-        package_ids = {
-            str(steam_license.license.package_id)
-            for steam_license in steam_licenses
-        }
-        cached_package_ids = self._games_cache.get_package_ids()
-
-        if package_ids != cached_package_ids:
-            logger.info(
-                "Licenses list changed (cached packages: %d, new packages: %d). Resetting cache.",
-                len(cached_package_ids),
-                len(package_ids),
-            )
-            self._games_cache.reset_storing_map()
-            licenses_to_import = steam_licenses
-        else:
-            self._games_cache.update_license_ownership(steam_licenses)
-            licenses_to_import = [
-                steam_license
-                for steam_license in steam_licenses
-                if str(steam_license.license.package_id) not in resolved_packages
-            ]
-
-        logger.info("Starting license import for %d packages, skipping %d already resolved.",
-            len(licenses_to_import),
-            len(steam_licenses) - len(licenses_to_import),
-        )
-        self._games_cache.start_packages_import(licenses_to_import)
+        licenses_to_import = self._games_cache.start_packages_import(steam_licenses)
+        logger.info("Handling %d licenses, requesting details of %d", len(steam_licenses), len(licenses_to_import))
 
         for offset in range(0, len(licenses_to_import), PICS_PACKAGE_BATCH_SIZE):
-            batch = licenses_to_import[offset:offset + PICS_PACKAGE_BATCH_SIZE]
-            logger.info(
-                "Requesting package batch %d-%d of %d",
-                offset + 1,
-                offset + len(batch),
-                len(licenses_to_import),
-            )
-            await self._protobuf_client.get_packages_info(batch)
-
-    def _app_info_handler(self, appid, package_id=None, title=None, type=None, parent=None):
-        app_info_required = False
-        if package_id:
-            app_info_required = self._games_cache.update_license_apps(package_id, appid)
-        if title and type:
-            self._games_cache.update_app_title(appid, title, type, parent)
-        return app_info_required
-
-    def _package_info_handler(self, package_id):
-        self._games_cache.update_packages(package_id)
+            await self._protobuf_client.get_packages_info(licenses_to_import[offset:offset + PICS_PACKAGE_BATCH_SIZE])
 
     async def _translations_handler(self, appid, translations=None):
         if appid and translations:
@@ -498,7 +447,7 @@ class ProtocolClient:
                 "name": name.strip() or name,
             })
 
-        logger.info(
+        logger.debug(
             "Achievement mapping for %s: schema=%d, user_entries=%d, "
             "exported=%d, name_only=%d, missing_schema=%d",
             game_id,
@@ -508,12 +457,12 @@ class ProtocolClient:
             name_only_count,
             missing_schema_count,
         )
-        self._stats_cache.update_stats(game_id, None, unlocked_achievements)
+        self._stats_cache.update(game_id, unlocked_achievements)
 
     def _achievement_timeout_handler(self, game_id: str):
         self._user_achievements.pop(game_id, None)
         self._game_achievement_schemas.pop(game_id, None)
-        self._stats_cache.game_stats_import_timed_out(game_id)
+        self._stats_cache.fail([game_id])
 
     async def _times_handler(self, game_id, time_played, last_played):
         self._times_cache.update_time(str(game_id), time_played, last_played)
