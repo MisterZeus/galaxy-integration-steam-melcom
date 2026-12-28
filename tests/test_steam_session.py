@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from tests.fake_steam import FakeSteam, GUARD_CODE, PASSWORD, STEAM_ID, USER
 
 from galaxy.api.consts import PresenceState
-from galaxy.api.errors import BackendTimeout
+from galaxy.api.errors import BackendNotAvailable, BackendTimeout, NetworkError
 from galaxy.api.types import Authentication, NextStep
 
 import backend_steam_network
@@ -370,6 +370,33 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         self.steam.drop_connections()
         async with asyncio.timeout(5):
             self.assertEqual(1, len(await backend.get_unlocked_achievements("100", None)))
+
+    async def test_waits_between_attempts_while_offline(self):
+        for error in (NetworkError, BackendNotAvailable, BackendTimeout):
+            with self.subTest(error=error.__name__), mock.patch.multiple(
+                    websocket_client, STABLE_CONNECTION_SECONDS=0.05, RECONNECT_INTERVAL_SECONDS=0.1):
+                self.steam.logons = 0
+                backend = await self.log_in()
+                await asyncio.sleep(0.1)  # a long, healthy session
+                attempts = []
+
+                async def offline(_cell_id):
+                    attempts.append(time.monotonic())
+                    raise error()
+                    yield
+
+                online = backend._websocket_client._websocket_list.get
+                backend._websocket_client._websocket_list.get = offline
+                self.steam.drop_connections()
+                await asyncio.sleep(0.65)
+                self.assertGreaterEqual(len(attempts), 2)
+                self.assertLessEqual(len(attempts), 9)
+                if error is NetworkError:  # back within one interval, however long it took
+                    self.assertGreaterEqual(len(attempts), 5)
+
+                backend._websocket_client._websocket_list.get = online
+                await eventually(lambda: self.steam.logons == 2)
+                await self.stop()
 
     async def test_reconnects_when_steam_is_briefly_unavailable(self):
         backend = await self.log_in()

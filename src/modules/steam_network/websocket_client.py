@@ -106,7 +106,7 @@ class WebSocketClient:
         self._auth_results : asyncio.Queue = asyncio.Queue()
         self._auth_request_ids = count(1)
         self._unanswered_auth_request : Optional[Dict[str, Any]] = None
-        self._connected_at = 0.0
+        self._connected_at : Optional[float] = None #None while there is no connection
         self._logged_in = False #whether to log in again by ourselves after a reconnection
         self._failed_connections = 0
         self.used_server_cell_id: int = 0
@@ -189,7 +189,8 @@ class WebSocketClient:
                 logger.error(
                     "Failed to establish authenticated WebSocket connection: %r", error
                 )
-                self._failed_connections = max(self._failed_connections, 1) #always wait before the next attempt
+                #The computer is probably offline. Trying costs nothing then, so keep the wait short to be back soon.
+                self._failed_connections = 1
             #lost authorization mid-run. We need to propegate this error to gog so it knows to notify the user and get them to log back in.
             except AuthenticationRequired:
                 logger.error("Authentication lost mid use. resetting the run and auth tasks so they are ready for the user to log in again.")
@@ -215,12 +216,15 @@ class WebSocketClient:
             await self._wait_before_reconnecting()
 
     def _was_connection_stable(self) -> bool:
-        return asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
+        return self._connected_at is not None and asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
 
     async def _wait_before_reconnecting(self):
         #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
         if self._was_connection_stable():
             self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
+        #Forget the ended connection. Otherwise its long life would excuse every failure that follows.
+        self._connected_at = None
+        self._current_ws_address = None
         if self._failed_connections:
             delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)
             delay *= random.uniform(0.8, 1.2)
