@@ -671,7 +671,7 @@ class ProtobufClient:
                     logger.warning('Received session_id %s while client one is %s', header.client_sessionid, self._session_id)
             await self._process_message(emsg, header, packet[8 + header_len:])
         else:
-            logger.warning("Packet for %d with extended header - ignoring", emsg)
+            logger.debug("Packet for %d with extended header - ignoring", emsg)
 
     async def _process_message(self, emsg: int, header, body):
         logger.debug("[In] %d", emsg)

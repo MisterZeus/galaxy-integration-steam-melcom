@@ -4,6 +4,14 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.5.1-64bit
+
+### Fixed for Version 2.5.1-64bit
+
+- **Busy loop while offline:** When the internet connection was lost after a longer session, the plugin tried to reconnect about a thousand times a second and filled its log. It now tries every 20 seconds.
+
+---
+
 ## Version 2.5.0-64bit
 
 ### Added for Version 2.5.0-64bit
