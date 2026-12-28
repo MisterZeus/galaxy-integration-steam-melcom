@@ -4,6 +4,14 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.6.2-64bit
+
+### Changed for Version 2.6.2-64bit
+
+- **Smaller and simpler code:** Removed code that nothing used, including about 1,600 Steam message codes, and folded most functions that were only called from one place into their callers. The plugin should behave exactly as before.
+
+---
+
 ## Version 2.6.1-64bit
 
 ### Changed for Version 2.6.1-64bit

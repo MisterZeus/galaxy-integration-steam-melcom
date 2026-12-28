@@ -22,9 +22,10 @@ import windows_notification
 from galaxy.api import jsonrpc
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
-from steam_network import qr_code, secure_credential_storage
+from steam_network import machine_id, presence, qr_code, secure_credential_storage
 from steam_network.appinfo import parse_app_info
 from steam_network.games_cache import GamesCache
+from steam_network.protocol.steam_types import ProtoUserInfo
 from steam_network.qr_login import QrLoginPage
 from steam_network.websocket_list import WebSocketList
 
@@ -165,6 +166,56 @@ class LocalSizeTest(unittest.TestCase):
             manifest(3, 4, "broken")
             with mock.patch.object(client, "get_library_folders", return_value=[folder]):
                 self.assertEqual({"1": 50, "2": 20, "3": None}, client.get_local_sizes())
+
+
+class LocalGamesTest(unittest.TestCase):
+    def test_games_of_two_libraries(self):
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        libraries = (folder / "steam", folder / "extra")
+        for library, app_ids in zip(libraries, ((10, 12230, 30), (10, 40))):
+            (library / "steamapps").mkdir(parents=True)
+            for app_id in app_ids:
+                (library / "steamapps" / f"appmanifest_{app_id}.acf").write_text("")
+        config = libraries[0] / "steamapps" / "libraryfolders.vdf"
+        config.write_text('"libraryfolders"\n{\n"1"\n{\n"path" "%s"\n}\n}' % libraries[1].as_posix())
+        self.enterContext(mock.patch.object(client.platform, "system", return_value="Windows"))
+        winreg = self.enterContext(mock.patch.object(client, "winreg", mock.MagicMock()))
+        winreg.QueryValueEx.return_value = [str(libraries[0])]
+        self.enterContext(mock.patch.object(client, "registry_apps_as_dict", return_value={
+            "10": {"Installed": 1, "Running": 1}, "12100": {"installed": 0}, "12230": {"installed": 1},
+            "40": {"Installed": 0}, "99": {"Installed": 1}}))
+
+        installed, running = client.LocalGameState.Installed, client.LocalGameState.Running
+        self.assertEqual({"10": installed | running, "12100": installed, "40": client.LocalGameState.None_},
+                         {game.game_id: game.local_game_state for game in client.local_games_list()})
+        config.write_text("{ broken")
+        self.assertEqual({"10", "12100"}, {game.game_id for game in client.local_games_list()})
+        winreg.OpenKey.side_effect = OSError  # Steam isn't installed
+        self.assertEqual([], client.local_games_list())
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows")
+    def test_reads_the_real_registry(self):
+        self.assertIsInstance(client.registry_apps_as_dict(), dict)
+        self.assertFalse(plugin.is_uri_handler_installed("no-such-protocol"))
+        plugin.get_steam_registry_monitor().close()
+        with mock.patch.object(machine_id.logger, "warning") as failed:
+            self.assertEqual(32, len(machine_id.machine_id()))
+        failed.assert_not_called()
+
+
+class PresenceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_status_is_translated(self):
+        def tokens(**values):
+            return {5: types.SimpleNamespace(tokens=[
+                types.SimpleNamespace(name="#" + name, value=value) for name, value in values.items()])}
+
+        async def status(translations):
+            info = ProtoUserInfo(game_id=5, rich_presence={"steam_display": "#Status", "map": "#Map_A"})
+            return (await presence.presence_from_user_info(info, translations)).in_game_status
+
+        self.assertEqual("Playing Old Town", await status(tokens(Status="Playing %map%", Map_A="Old Town")))
+        self.assertIsNone(await status(tokens(Status="again #Status")))  # never ends
+        self.assertIsNone(await status({}))
 
 
 class HttpClientTest(unittest.IsolatedAsyncioTestCase):

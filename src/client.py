@@ -5,7 +5,7 @@ import os
 import enum
 import platform
 from importlib import import_module
-from typing import Iterable, List, Optional, Dict, Any
+from typing import Iterable, Optional, Dict, Any
 
 import vdf
 from galaxy.api.types import LocalGame, LocalGameState
@@ -72,7 +72,7 @@ if platform.system() == "Windows":
     winreg = import_module("winreg")
 
 
-    def _windows_registry_apps_as_dict():
+    def registry_apps_as_dict():
         try:
             apps = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam\Apps")
         except OSError as e:
@@ -109,12 +109,10 @@ if platform.system() == "Windows":
 
         return apps_dict
 
-    registry_apps_as_dict = _windows_registry_apps_as_dict
-
 
 elif platform.system().lower() == "darwin":
     # macOS registry emulation via registry.vdf.
-    def _macos_registry_apps_as_dict():
+    def registry_apps_as_dict():
         try:
             registry = load_vdf(os.path.expanduser("~/Library/Application Support/Steam/registry.vdf"))
         except OSError:
@@ -127,48 +125,31 @@ elif platform.system().lower() == "darwin":
             logger.exception("Failed to parse Steam registry")
             return {}
 
-    registry_apps_as_dict = _macos_registry_apps_as_dict
-
 # Fallback for other systems.
 else:
-    def _empty_registry_apps_as_dict():
+    def registry_apps_as_dict():
         return {}
-
-    registry_apps_as_dict = _empty_registry_apps_as_dict
-
-
-def get_app_states_from_registry(app_dict):
-    app_states = {}
-    for game, game_data in app_dict.items():
-        state = LocalGameState.None_
-        for k, v in game_data.items():
-            if k.lower() == "running" and str(v) == "1":
-                state |= LocalGameState.Running
-            if k.lower() == "installed" and str(v) == "1":
-                state |= LocalGameState.Installed
-        normalized_game = normalize_app_id(game)
-        app_states[normalized_game] = app_states.get(normalized_game, LocalGameState.None_) | state
-
-    return app_states
 
 
 def local_games_list():
     local_games = []
-    seen_app_ids = set()
     try:
         library_folders = get_library_folders()
         logger.debug("Checking library folders: %s", str(library_folders))
-        apps_ids = get_installed_games(library_folders)
-        app_states = get_app_states_from_registry(registry_apps_as_dict())
-        for app_id in apps_ids:
-            if app_id in seen_app_ids:
-                continue
-            seen_app_ids.add(app_id)
-            app_state = app_states.get(app_id)
-            if app_state is None:
-                continue
-            local_game = LocalGame(app_id, app_state)
-            local_games.append(local_game)
+        app_states = {}
+        for game, game_data in registry_apps_as_dict().items():
+            state = LocalGameState.None_
+            for k, v in game_data.items():
+                if k.lower() == "running" and str(v) == "1":
+                    state |= LocalGameState.Running
+                if k.lower() == "installed" and str(v) == "1":
+                    state |= LocalGameState.Installed
+            app_id = normalize_app_id(game)
+            app_states[app_id] = app_states.get(app_id, LocalGameState.None_) | state
+        # A dictionary, because two libraries can list the same game
+        for app_id in dict.fromkeys(map(app_id_from_manifest_path, get_app_manifests(library_folders))):
+            if app_id in app_states:
+                local_games.append(LocalGame(app_id, app_states[app_id]))
     except:
         logger.exception("Failed to get local games list")
     return local_games
@@ -189,12 +170,38 @@ def get_state_changes(old_list, new_list):
 
 
 def get_library_folders() -> Iterable[str]:
-    configuration_folder = get_configuration_folder()
+    if platform.system() == "Windows":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                configuration_folder = str(winreg.QueryValueEx(key, "SteamPath")[0])
+        except OSError:
+            logger.info("Steam not installed")
+            return []
+    elif platform.system().lower() == "darwin":
+        configuration_folder = os.path.expanduser("~/Library/Application Support/Steam")
+    else:
+        raise RuntimeError("Not supported OS")
     if not configuration_folder:
         return []
+
     steam_apps_folder = os.path.join(configuration_folder, "steamapps")  # Steam stores the default library in the configuration folder.
     library_folders_config = os.path.join(steam_apps_folder, "libraryfolders.vdf")
-    library_folders = get_custom_library_folders(library_folders_config) or []
+    library_folders = []
+    try:
+        config = load_vdf(library_folders_config)["LibraryFolders"]
+        for i in itertools.count(1):
+            library_folder = config.get(str(i))
+            if library_folder is None:
+                break
+            try:
+                library_path = library_folder["path"]
+            except TypeError:
+                library_path = library_folder
+            library_folders.append(os.path.join(library_path, "steamapps"))
+    except (OSError, SyntaxError, KeyError):
+        logger.exception("Failed to parse %s", library_folders_config)
+        library_folders = []
+
     deduplicated = []
     seen_paths = set()
     for path in [steam_apps_folder] + library_folders:
@@ -218,42 +225,6 @@ def get_client_executable() -> Optional[str]:
         return "/Applications/Steam.app/Contents/MacOS/steam_osx"
     else:
         raise RuntimeError("Not supported OS")
-
-
-def get_configuration_folder():
-    if platform.system() == "Windows":
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
-                return str(winreg.QueryValueEx(key, "SteamPath")[0])
-        except OSError:
-            logger.info("Steam not installed")
-            return None
-    elif platform.system().lower() == "darwin":
-        return os.path.expanduser("~/Library/Application Support/Steam")
-    else:
-        raise RuntimeError("Not supported OS")
-
-
-def get_custom_library_folders(config_path: str) -> Optional[List[str]]:
-    """Parses library folders config file and returns a list of folders paths"""
-    try:
-        config = load_vdf(config_path)
-        result = []
-        for i in itertools.count(1):
-            library_folders = config["LibraryFolders"]
-            numerical_vdf_key = str(i)
-            library_folder = library_folders.get(numerical_vdf_key)
-            if library_folder is None:
-                break
-            try:
-                library_path = library_folder["path"]
-            except TypeError:
-                library_path = library_folder
-            result.append(os.path.join(library_path, "steamapps"))
-        return result
-    except (OSError, SyntaxError, KeyError):
-        logger.exception("Failed to parse %s", config_path)
-        return None
 
 
 def get_app_manifests(library_folders: Iterable[str]) -> Iterable[str]:
@@ -280,10 +251,3 @@ def get_local_sizes() -> Dict[str, Optional[int]]:
             logger.warning("Cannot read the size in %s: %r", path, e)
         sizes[app_id_from_manifest_path(path)] = size
     return sizes
-
-
-def get_installed_games(library_paths: Iterable[str]) -> Iterable[str]:
-    for app_manifest_path in get_app_manifests(library_paths):
-        app_id = app_id_from_manifest_path(app_manifest_path)
-        if app_id:
-            yield app_id
