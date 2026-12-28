@@ -33,6 +33,8 @@ from .messages.steammessages_clientserver_login_pb2 import (
 from .messages.steammessages_auth_pb2 import (
     CAuthentication_BeginAuthSessionViaCredentials_Request,
     CAuthentication_BeginAuthSessionViaCredentials_Response,
+    CAuthentication_BeginAuthSessionViaQR_Request,
+    CAuthentication_BeginAuthSessionViaQR_Response,
     CAuthentication_GetPasswordRSAPublicKey_Request,
     CAuthentication_GetPasswordRSAPublicKey_Response,
     CAuthentication_PollAuthSessionStatus_Request,
@@ -84,7 +86,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 LOG_SENSITIVE_DATA = False
 MAX_INFLIGHT_JOBS = 8
-ACHIEVEMENT_RESPONSE_TIMEOUT = 30
+ACHIEVEMENT_RESPONSE_TIMEOUT = 10 #times the number of the attempt. Steam usually answers in a quarter of a second
 MAX_ACHIEVEMENT_ATTEMPTS = 3
 ACHIEVEMENT_RETRY_DELAY = 2
 PICS_APP_BATCH_SIZE = 1000
@@ -95,6 +97,7 @@ GET_LAST_PLAYED_TIMES = 'Player.ClientGetLastPlayedTimes#1'
 CLOUD_CONFIG_DOWNLOAD = 'CloudConfigStore.Download#1'
 REQUEST_FRIEND_PERSONA_STATES = "Chat.RequestFriendPersonaStates#1"
 GET_RSA_KEY = "Authentication.GetPasswordRSAPublicKey#1"
+LOGIN_QR = "Authentication.BeginAuthSessionViaQR#1"
 LOGIN_CREDENTIALS = "Authentication.BeginAuthSessionViaCredentials#1"
 UPDATE_TWO_FACTOR = "Authentication.UpdateAuthSessionWithSteamGuardCode#1"
 CHECK_AUTHENTICATION_STATUS = "Authentication.PollAuthSessionStatus#1"
@@ -119,6 +122,7 @@ class ProtobufClient:
         #new auth flow
         self.rsa_handler:                   Optional[Callable[[EResult, int, int, int], Awaitable[None]]] = None
         self.login_handler:                 Optional[Callable[[EResult,CAuthentication_BeginAuthSessionViaCredentials_Response], Awaitable[None]]] = None
+        self.qr_login_handler:              Optional[Callable[[EResult, CAuthentication_BeginAuthSessionViaQR_Response], Awaitable[None]]] = None
         self.two_factor_update_handler:     Optional[Callable[[EResult, str], Awaitable[None]]] = None
         self.poll_status_handler:           Optional[Callable[[EResult, CAuthentication_PollAuthSessionStatus_Response], Awaitable[None]]] = None
         #old auth flow. Used to confirm login and repeat logins using the refresh token.
@@ -342,6 +346,26 @@ class ProtobufClient:
         else:
             logger.warning("NO LOGIN HANDLER SET!")
 
+    async def log_on_qr(self, os_value: int):
+        """Ask for a QR code that signs this device in once the user scans and approves it in the Steam app."""
+        friendly_name: str = sock.gethostname() + " (GOG Galaxy)"
+
+        message = CAuthentication_BeginAuthSessionViaQR_Request()
+        message.website_id = "Client"
+        message.device_friendly_name = friendly_name
+        message.platform_type = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient
+        message.device_details.device_friendly_name = friendly_name
+        message.device_details.os_type = os_value if os_value >= 0 else 0
+        message.device_details.platform_type = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient
+
+        await self._send_service_method_with_name(message, LOGIN_QR)
+
+    async def _process_qr_login(self, result, body):
+        message = CAuthentication_BeginAuthSessionViaQR_Response()
+        message.ParseFromString(body)
+        if self.qr_login_handler is not None:
+            await self.qr_login_handler(result, message)
+
     async def update_steamguard_data(self, client_id: int, steam_id:int, code:str, code_type:EAuthSessionGuardType):
         message = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request()
 
@@ -486,7 +510,8 @@ class ProtobufClient:
 
     async def _expire_achievement_request(self, game_id: str):
         try:
-            await asyncio.sleep(ACHIEVEMENT_RESPONSE_TIMEOUT)
+            timeout = ACHIEVEMENT_RESPONSE_TIMEOUT * self._achievement_attempts[game_id]
+            await asyncio.sleep(timeout)
             pending_job_ids = self._achievement_job_ids.pop(game_id, set())
             request_types = sorted({self._achievement_request_types.pop(job_id)
                                     for job_id in pending_job_ids})
@@ -501,7 +526,7 @@ class ProtobufClient:
                 logger.warning(
                     "Achievement responses timed out for %s after %ds (%d response(s) missing); "
                     "retrying attempt %d/%d after %ds",
-                    game_id, ACHIEVEMENT_RESPONSE_TIMEOUT, len(pending_job_ids),
+                    game_id, timeout, len(pending_job_ids),
                     attempt + 1, MAX_ACHIEVEMENT_ATTEMPTS, delay,
                 )
                 # Keep completed halves and retry missing responses through the bounded queue.
@@ -516,7 +541,7 @@ class ProtobufClient:
             logger.warning(
                 "Achievement responses timed out for %s after %ds (%d response(s) missing); "
                 "all %d attempts exhausted",
-                game_id, ACHIEVEMENT_RESPONSE_TIMEOUT, len(pending_job_ids), MAX_ACHIEVEMENT_ATTEMPTS,
+                game_id, timeout, len(pending_job_ids), MAX_ACHIEVEMENT_ATTEMPTS,
             )
             if self.achievement_timeout_handler is not None:
                 result = self.achievement_timeout_handler(game_id)
@@ -646,7 +671,7 @@ class ProtobufClient:
                     logger.warning('Received session_id %s while client one is %s', header.client_sessionid, self._session_id)
             await self._process_message(emsg, header, packet[8 + header_len:])
         else:
-            logger.warning("Packet for %d with extended header - ignoring", emsg)
+            logger.debug("Packet for %d with extended header - ignoring", emsg)
 
     async def _process_message(self, emsg: int, header, body):
         logger.debug("[In] %d", emsg)
@@ -791,11 +816,13 @@ class ProtobufClient:
 
         account_id = self.confirmed_steam_id - self._ACCOUNT_ID_MASK
         licenses_by_package: Dict[str, SteamLicense] = {}
+        expired_packages = []
 
         for license in message.licenses:
             # license.type 1024 = free games
-            # license.flags 520 = unidentified trash entries (games which are not owned nor are free)
+            # license.flags 520 = expired (8) and region restriction expired (512): neither owned nor free
             if int(license.flags) == 520:
+                expired_packages.append(license.package_id)
                 continue
 
             if license.package_id == 0:
@@ -812,6 +839,8 @@ class ProtobufClient:
                     shared=shared,
                 )
 
+        if expired_packages:
+            logger.info("Skipped %d expired license(s), packages: %s", len(expired_packages), expired_packages)
         await self.license_import_handler(list(licenses_by_package.values()))
 
     async def _process_product_info_response(self, body):
@@ -975,10 +1004,11 @@ class ProtobufClient:
             await self._process_rsa(eresult, body)
         elif target_job_name == LOGIN_CREDENTIALS:
             await self._process_login(eresult, body)
+        elif target_job_name == LOGIN_QR:
+            await self._process_qr_login(eresult, body)
         elif target_job_name == UPDATE_TWO_FACTOR:
             await self._process_steamguard_update(eresult, body)
         elif target_job_name == CHECK_AUTHENTICATION_STATUS:
             await self._process_auth_poll_status(eresult, body)
         else:
-            logger.warning("Unparsed message, no idea what it is. Tell me")
-            logger.warning("job name: \"" + target_job_name + "\"")
+            logger.debug("Ignored service message %s", target_job_name)

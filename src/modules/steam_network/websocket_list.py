@@ -38,8 +38,10 @@ class WebSocketList:
 
     async def get(self, cell_id: int) -> AsyncGenerator[str, None]:
         sockets = await self._fetch_new_list(cell_id)
-        for socket in sockets:
-            if current_time() > self._servers_blacklist.get(self.__host_name(socket), 0):
-                yield socket
-            else:
-                logger.info("Omitting blacklisted server %s", socket)
+        now = current_time()
+        usable = [socket for socket in sockets if now > self._servers_blacklist.get(self.__host_name(socket), 0)]
+        if len(usable) < len(sockets):
+            logger.info("Avoiding %d of %d servers after recent failures", len(sockets) - len(usable), len(sockets))
+        # Steam may offer only a few hosts. A server that failed before is better than none at all.
+        for socket in usable or sockets:
+            yield socket

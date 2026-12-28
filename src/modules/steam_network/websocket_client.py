@@ -1,14 +1,17 @@
 import asyncio
+import base64
+import json
 from asyncio.futures import Future
 import logging
 import random
 import ssl
+from dataclasses import dataclass
 from itertools import count
 from typing import Callable, Optional, Any, Dict, List
 
 import websockets.exceptions
 from websockets.asyncio.client import ClientConnection, connect
-from galaxy.api.errors import BackendNotAvailable, BackendTimeout, BackendError, InvalidCredentials, NetworkError, AccessDenied, AuthenticationRequired
+from galaxy.api.errors import BackendNotAvailable, BackendTimeout, BackendError, InvalidCredentials, NetworkError, AccessDenied, AuthenticationRequired, UnknownBackendResponse
 
 from galaxy.api.jsonrpc import ApplicationError
 
@@ -51,6 +54,24 @@ def asyncio_future() -> Future:
     return loop.create_future()
 
 
+def steam_id_from_token(token: str) -> int:
+    """Read the account from a login token. Steam doesn't send it separately after a QR login."""
+    try:
+        payload = token.split(".")[1]
+        return int(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise UnknownBackendResponse()
+
+
+@dataclass
+class QrLogin:
+    client_id: int
+    request_id: bytes
+    challenge_url: str
+    interval: float
+    scanned: bool = False
+
+
 class WebSocketClient:
     def __init__(
         self,
@@ -85,13 +106,14 @@ class WebSocketClient:
         self._auth_results : asyncio.Queue = asyncio.Queue()
         self._auth_request_ids = count(1)
         self._unanswered_auth_request : Optional[Dict[str, Any]] = None
-        self._connected_at = 0.0
+        self._connected_at : Optional[float] = None #None while there is no connection
         self._logged_in = False #whether to log in again by ourselves after a reconnection
         self._failed_connections = 0
         self.used_server_cell_id: int = 0
         self._current_ws_address: Optional[str] = None
 
         self._steam_polling_data : Optional[SteamPollingData] = None
+        self.qr_login : Optional[QrLogin] = None
 
     async def request_auth(self, mode: str, timeout: float, **params) -> UserActionRequired:
         """Run one step of the login and return what has to happen next."""
@@ -160,13 +182,15 @@ class WebSocketClient:
                 logger.warning(f"WebSocket is trying to connect... {repr(error)}")
             except (BackendNotAvailable, BackendTimeout, BackendError) as error:
                 logger.warning(f"{repr(error)}. Trying with different CM...")
-                if self._current_ws_address is not None:
+                #Steam also drops every connection that isn't logged in after a minute. The server is fine then.
+                if self._current_ws_address is not None and not self._was_connection_stable():
                     self._websocket_list.add_server_to_ignored(self._current_ws_address, timeout_sec=BLACKLISTED_CM_EXPIRATION_SEC)
             except NetworkError as error:
                 logger.error(
                     "Failed to establish authenticated WebSocket connection: %r", error
                 )
-                self._failed_connections = max(self._failed_connections, 1) #always wait before the next attempt
+                #The computer is probably offline. Trying costs nothing then, so keep the wait short to be back soon.
+                self._failed_connections = 1
             #lost authorization mid-run. We need to propegate this error to gog so it knows to notify the user and get them to log back in.
             except AuthenticationRequired:
                 logger.error("Authentication lost mid use. resetting the run and auth tasks so they are ready for the user to log in again.")
@@ -191,10 +215,16 @@ class WebSocketClient:
             await self._close_protocol_client()
             await self._wait_before_reconnecting()
 
+    def _was_connection_stable(self) -> bool:
+        return self._connected_at is not None and asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
+
     async def _wait_before_reconnecting(self):
         #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
-        if asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS:
+        if self._was_connection_stable():
             self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
+        #Forget the ended connection. Otherwise its long life would excuse every failure that follows.
+        self._connected_at = None
+        self._current_ws_address = None
         if self._failed_connections:
             delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)
             delay *= random.uniform(0.8, 1.2)
@@ -334,7 +364,8 @@ class WebSocketClient:
             if self._unanswered_auth_request is None or not self._auth_requests.empty():
                 self._unanswered_auth_request = await self._auth_requests.get()
             response : Dict[str,Any] = self._unanswered_auth_request
-            logger.info("Handling login step %s", response['mode'])
+            log_level = logging.DEBUG if response['mode'] == AuthCall.QR_POLL else logging.INFO #repeats every few seconds
+            logger.log(log_level, "Handling login step %s", response['mode'])
 
             #auth flow changes (version 1.0.4+): Now, instead of just using the client login call, we need to do a few more steps. 
             #Each of these steps is represented by an AuthCall enum value, and the backend sends us this value along with what they want us to do.
@@ -393,6 +424,12 @@ class WebSocketClient:
                     )
                     if new_client_id is not None:
                         self._steam_polling_data.client_id = new_client_id
+            elif (mode == AuthCall.QR_BEGIN):
+                message = await self._require_protocol_client().begin_qr_login()
+                self.qr_login = QrLogin(message.client_id, message.request_id, message.challenge_url, message.interval)
+                ret_code = UserActionRequired.NoActionConfirmLogin
+            elif (mode == AuthCall.QR_POLL):
+                ret_code = await self._poll_qr_login(auth_lost_handler)
             elif (mode == AuthCall.TOKEN):
                 logger.info("Finalizing Log in using the new auth refresh token and the classic login call")
                 username = self._user_info_cache.account_username
@@ -407,13 +444,37 @@ class WebSocketClient:
             else:
                 ret_code = UserActionRequired.InvalidAuthData
 
-            logger.info(f"Response from auth {ret_code!r}")
+            logger.log(log_level, "Response from auth %r", ret_code)
             if ret_code == UserActionRequired.NoActionRequired:
                 self._logged_in = True
                 self._failed_connections = 0
             self._answer_auth_request(ret_code)
 
         logger.info("Finished authentication")
+
+    async def _poll_qr_login(self, auth_lost_handler) -> UserActionRequired:
+        if self.qr_login is None:
+            return UserActionRequired.TwoFactorExpired
+        message = await self._require_protocol_client().poll_qr_login(
+            self.qr_login.client_id, self.qr_login.request_id, auth_lost_handler)
+        if message is None:
+            self.qr_login = None
+            return UserActionRequired.TwoFactorExpired
+        if message.refresh_token:
+            self._user_info_cache.steam_id = steam_id_from_token(message.refresh_token)
+            self._user_info_cache.account_username = message.account_name
+            self._user_info_cache.persona_name = message.account_name
+            self._user_info_cache.access_token = message.access_token
+            self._user_info_cache.refresh_token = message.refresh_token
+            self.qr_login = None
+            return UserActionRequired.NoActionConfirmToken
+        #Steam replaces the code every now and then
+        if message.new_client_id:
+            self.qr_login.client_id = message.new_client_id
+        if message.new_challenge_url:
+            self.qr_login.challenge_url = message.new_challenge_url
+        self.qr_login.scanned = message.had_remote_interaction
+        return UserActionRequired.NoActionConfirmLogin
 
     async def _resume_session(self, auth_lost_handler):
         """Log in with the saved token after a reconnection, and repeat the imports that were cut off."""

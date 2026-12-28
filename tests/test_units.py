@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import pathlib
 import sys
@@ -13,11 +14,21 @@ import vdf
 
 import client
 import plugin
+import settings
+from galaxy.api import jsonrpc
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
-from steam_network import secure_credential_storage
+from steam_network import qr_code, secure_credential_storage
 from steam_network.appinfo import parse_app_info
 from steam_network.games_cache import GamesCache
+from steam_network.qr_login import QrLoginPage
+from steam_network.websocket_list import WebSocketList
+
+KNOWN_QR_CODES = {
+    'https://s.team/q/1/12345678901234567890': (29, 'f817921cab5d05a8'),
+    'a': (21, '0b2a5ded825360b8'),
+    "https://s.team/" + "0123456789" * 14: (53, 'd634e940273e8cea'),
+}
 
 
 def steam_license(package_id, shared=False, change_number=1):
@@ -46,6 +57,54 @@ class AppInfoTest(unittest.TestCase):
 
     def test_unquoted_text_uses_full_parser(self):
         self.assertEqual("Quake", parse_app_info("appinfo\n{\ncommon\n{\nname Quake\ntype game\n}\n}\n").title)
+
+
+class QrCodeTest(unittest.TestCase):
+    def test_known_codes(self):
+        # Checked with OpenCV's QR code reader when they were added.
+        for text, expected in KNOWN_QR_CODES.items():
+            matrix = qr_code.encode(text)
+            packed = "\n".join("".join("#" if dark else "." for dark in row) for row in matrix)
+            self.assertEqual(expected, (len(matrix), hashlib.sha256(packed.encode()).hexdigest()[:16]))
+
+    def test_too_long(self):
+        with self.assertRaises(ValueError):
+            qr_code.encode("x" * 214)
+
+
+class QrLoginPageTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.page = QrLoginPage()
+        await self.page.start()
+        self.addCleanup(self.page.close)
+        self.host, self.secret = self.page.browser_url.split("/")[2:4]
+
+    async def get(self, path, host=None, method="GET"):
+        reader, writer = await asyncio.open_connection(*self.host.split(":"))
+        writer.write(f"{method} {path} HTTP/1.1\r\nHost: {host or self.host}\r\n\r\n".encode())
+        response = await reader.read()
+        writer.close()
+        head, _, body = response.partition(b"\r\n\r\n")
+        return int(head.split()[1]), body.decode()
+
+    async def test_status(self):
+        self.page.show_code("https://s.team/q/1/1")
+        status, body = await self.get(f"/{self.secret}/status")
+        self.assertEqual((200, "waiting"), (status, json.loads(body)["state"]))
+        self.assertTrue(json.loads(body)["code"].startswith("<svg"))
+        self.page.show_approved()
+        self.assertEqual("", json.loads((await self.get(f"/{self.secret}/status"))[1])["code"])
+
+    async def test_pages(self):
+        for name in ("browser", "window"):
+            self.assertIn(f'class="{name}"', (await self.get(f"/{self.secret}/{name}"))[1])
+
+    async def test_refuses_strangers(self):
+        self.assertEqual(404, (await self.get("/"))[0])
+        self.assertEqual(404, (await self.get("/guess/status"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/status", host="evil.example"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/status", method="POST"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/../page.html"))[0])
 
 
 class GamesCacheTest(unittest.IsolatedAsyncioTestCase):
@@ -122,6 +181,88 @@ class HttpClientTest(unittest.IsolatedAsyncioTestCase):
             await self.fetch(b"HTTP/1.0 503 Busy\r\n\r\n")
         with self.assertRaises(NetworkError):
             await self.fetch(b"")
+
+
+class WebSocketListTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_servers_are_avoided_but_never_all(self):
+        http_client = mock.Mock(get_servers=mock.AsyncMock(return_value=["one.example:443", "two.example:443", "one.example:27018"]))
+        servers = WebSocketList(http_client)
+
+        async def hosts():
+            return [url.split("/")[2] async for url in servers.get(0)]
+
+        servers.add_server_to_ignored("wss://one.example:443/cmsocket/", 300)
+        self.assertEqual(["two.example:443"], await hosts())
+        servers.add_server_to_ignored("wss://two.example:443/cmsocket/", 300)
+        self.assertEqual(3, len(await hosts()))
+
+
+class LogPrivacyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_messages_are_logged_without_personal_data(self):
+        lines, writer = [], mock.Mock()
+        connection = jsonrpc.Connection(mock.Mock(), writer)
+
+        def log(*args):
+            template, *values = args
+            lines.append(template % tuple(values))
+
+        with mock.patch.object(jsonrpc, "logger", mock.Mock(info=log)):
+            friend = {"user_id": "76561190000000001", "user_name": "Alyx"}
+            connection._send_response("1", {"friend_info_list": [friend]})
+            connection._send_response("2", friend)
+            connection.send_notification("user_presence_updated", {"user_id": 76561190000000001, "presence": "Alyx"})
+            connection.send_notification("game_time_updated", {"game_id": "400", "x": None})
+            connection._log_request(jsonrpc.Request("start", {"user_id_list": ["76561190000000001"]}, "3"), False)
+        text = "\n".join(lines)
+        self.assertEqual(5, len(lines))
+        self.assertNotIn("Alyx", text)
+        self.assertNotIn("7656119", text)
+        self.assertIn("<1 items>", text)
+        self.assertIn("'game_id': '400'", text)
+        self.assertIn(b"Alyx", writer.write.call_args_list[0].args[0])  # Galaxy still gets everything
+
+
+class SettingsTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}))
+        self.path = settings.settings_path()
+
+    def test_creates_file_with_defaults(self):
+        self.assertEqual(settings.Settings(import_demos=False), settings.load_settings())
+        text = self.path.read_text()
+        self.path.write_text(text.replace("import_demos = no", "import_demos = yes"), encoding="utf-8-sig")
+        self.assertTrue(settings.load_settings().import_demos)
+        self.assertIn("yes", self.path.read_text())
+
+    def test_damaged_file_means_defaults(self):
+        self.path.parent.mkdir(parents=True)
+        for text in ("", "nonsense", "[steam]\nimport_demos = maybe", "[other]\nx = 1", "import_demos = yes"):
+            self.path.write_text(text)
+            self.assertEqual(settings.Settings(), settings.load_settings())
+        self.path.write_bytes(b"\xff\xfe\x00")
+        self.assertEqual(settings.Settings(), settings.load_settings())
+
+    def test_saving_keeps_the_rest_of_the_file(self):
+        settings.load_settings()
+        self.path.write_text("; my note é\n[steam]\nother = 5\nImport_Demos: no\n", encoding="utf-8-sig")
+        self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+        self.assertEqual("; my note é\n[steam]\nother = 5\nimport_demos = yes\n", self.path.read_text(encoding="utf-8"))
+        self.assertTrue(settings.load_settings().import_demos)
+
+    def test_saving_repairs_missing_or_damaged_file(self):
+        for damaged in (None, b"nonsense", b"\xff\xfe\x00", b"[other]\nimport_demos = no\n"):
+            if damaged is not None:
+                self.path.write_bytes(damaged)
+            self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+            self.assertTrue(settings.load_settings().import_demos)
+            self.assertIn("; Also import demos", self.path.read_text())
+
+    def test_unusable_location(self):
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            self.assertFalse(settings.save_settings(settings.Settings()))
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            self.assertEqual(settings.Settings(), settings.load_settings())
 
 
 class CredentialStorageTest(unittest.TestCase):
