@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Collection, Dict, Iterable, List, Optional, Set
 import json
 import logging
 import time
@@ -10,6 +10,8 @@ from .w3_hack import WITCHER_3_DLCS_APP_IDS
 
 
 logger = logging.getLogger(__name__)
+
+DEMO_TYPES = frozenset(("demo", "beta"))  # Steam's internal name for a playtest is "beta"
 
 # Titles, types and package contents can change on Steam without notice.
 FULL_REFRESH_INTERVAL_SECONDS = 30 * 24 * 60 * 60
@@ -37,8 +39,9 @@ class GamesCache(ProtoCache):
     _VERSION = "2.0.0"
     _LEGACY_VERSION = "1.0.0"
 
-    def __init__(self):
+    def __init__(self, import_demos: bool = False):
         super().__init__()
+        self._game_types = frozenset(("game",)) | (DEMO_TYPES if import_demos else frozenset())
         self._licenses: Dict[str, License] = {}
         self._apps: Dict[str, App] = {}
         self._refreshed_at: float = 0.0
@@ -142,7 +145,7 @@ class GamesCache(ProtoCache):
 
     # reading
 
-    def _get_apps(self, shared: bool, type_: str) -> List[App]:
+    def _get_apps(self, shared: bool, types: Collection[str]) -> List[App]:
         result = []
         for license_ in self._licenses.values():
             if license_.shared != shared:
@@ -151,22 +154,33 @@ class GamesCache(ProtoCache):
                 app = self._apps.get(appid)
                 if app is None:
                     continue
-                if app.type == type_:
+                if app.type in types:
                     self._sent_apps[appid] = app
                     result.append(app)
                 # Necessary for the Witcher 3 => Witcher 3 GOTY import hack
-                elif type_ == "game" and app.type == "dlc" and appid in WITCHER_3_DLCS_APP_IDS:
+                elif "game" in types and app.type == "dlc" and appid in WITCHER_3_DLCS_APP_IDS:
                     result.append(app)
         return result
 
     def get_owned_games(self) -> List[App]:
-        return self._get_apps(False, "game")
+        return self._get_apps(False, self._game_types)
 
     def get_dlcs(self) -> List[App]:
-        return self._get_apps(False, "dlc")
+        return self._get_apps(False, ("dlc",))
+
+    def get_skipped_apps(self, imported_app_ids: Collection[str]) -> Dict[str, List[str]]:
+        """The user's own apps that are not in the given ones, by type."""
+        skipped: Dict[str, Set[str]] = {}
+        for license_ in self._licenses.values():
+            if license_.shared:
+                continue
+            for appid in license_.app_ids.difference(imported_app_ids):
+                app = self._apps.get(appid)
+                skipped.setdefault(app.type if app is not None else "no details", set()).add(appid)
+        return {type_: sorted(app_ids, key=int) for type_, app_ids in sorted(skipped.items())}
 
     def get_shared_games(self) -> List[App]:
-        return self._get_apps(True, "game")
+        return self._get_apps(True, ("game",))
 
     def consume_added_games(self) -> List[App]:
         """Games that appeared since the last import, without those only borrowed through Family Sharing."""
@@ -179,7 +193,7 @@ class GamesCache(ProtoCache):
         games = []
         for app in apps:
             self._sent_apps[app.appid] = app
-            if app.type == "game" and (app.appid in owned or app.appid not in shared):
+            if app.type in self._game_types and (app.appid in owned or app.appid not in shared):
                 games.append(app)
         return games
 

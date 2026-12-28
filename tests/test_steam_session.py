@@ -13,6 +13,7 @@ from galaxy.api.types import Authentication, NextStep
 import backend_steam_network
 from backend_steam_network import SteamNetworkBackend
 from persistent_cache_state import PersistentCacheState
+from settings import Settings
 from steam_network import secure_credential_storage, websocket_client
 from steam_network.protocol import protobuf_client
 from steam_network.protocol.consts import EResult
@@ -41,7 +42,7 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         while self.backends:
             await self.backends.pop().shutdown()
 
-    def start(self):
+    def start(self, settings=Settings()):
         def store(credentials):
             self.credentials = credentials
 
@@ -51,7 +52,7 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         http_client = mock.Mock()
         backend = SteamNetworkBackend(
             http_client, None, PersistentCacheState(), self.cache,
-            mock.Mock(), store, self.added_games.append, lost)
+            mock.Mock(), store, self.added_games.append, lost, settings)
 
         async def servers(_cell_id):
             yield self.steam.address
@@ -80,10 +81,10 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         step = await backend.pass_login_credentials("", {"end_uri": "file:///qr_start_finished"}, [])
         return backend, step.auth_params
 
-    async def restart(self):
+    async def restart(self, settings=Settings()):
         await self.stop()
         self.steam.forget_requests()
-        backend = self.start()
+        backend = self.start(settings)
         self.assertEqual(await backend.authenticate(self.credentials), Authentication(str(STEAM_ID), USER))
         return backend
 
@@ -214,6 +215,43 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         await eventually(lambda: 140 in self.steam.requested_apps and backend._games_cache.ready)
         await backend._update_owned_games()
         self.assertEqual([], self.added_games)
+
+    def add_other_apps(self):
+        self.steam.packages[20] = (1234, 1, [200, 201, 202, 203, 204])
+        self.steam.apps.update({
+            200: ("Swan Demo", "Demo", 9999), 201: ("Edge Playtest", "Beta", None), 202: ("Server", "Tool", None),
+            203: ("Songs", "Music", None), 204: ("Lonely DLC", "DLC", 9999)})
+
+    async def test_demos_are_optional_and_skipped_apps_are_logged(self):
+        self.add_other_apps()
+        lines = []
+        with mock.patch.object(backend_steam_network.logger, "info", lambda text, *args: lines.append(text % args)):
+            backend = await self.log_in()
+            games = await backend.get_owned_games()
+        self.assertEqual({"100", "110"}, {game.game_id for game in games})
+        self.assertIn("Imported 2 games and skipped 1 beta, 1 demo, 1 dlc, 1 music, 1 tool", lines)
+        self.assertEqual(["Skipped beta: 201", "Skipped demo: 200", "Skipped dlc: 204"],
+                         [line for line in lines if line.startswith("Skipped")])
+
+        # switching it on needs nothing new from Steam, and switching it off removes them again
+        backend = await self.restart(Settings(import_demos=True))
+        self.assertEqual({"100", "110", "200", "201"}, {game.game_id for game in await backend.get_owned_games()})
+        self.assertEqual([], self.steam.requested_apps)
+        backend = await self.restart()
+        self.assertEqual({"100", "110"}, {game.game_id for game in await backend.get_owned_games()})
+
+    async def test_new_demo_is_added_only_when_wanted(self):
+        await self.log_in()
+        for settings, expected in ((Settings(), []), (Settings(import_demos=True), ["200", "201"])):
+            self.steam.packages.pop(20, None)
+            backend = await self.restart(settings)
+            await backend.get_owned_games()
+            self.add_other_apps()
+            self.steam.packages[20] = (1234, len(expected) + 5, [200, 201])
+            await self.steam.send_licenses(self.steam.connections[-1])
+            await eventually(lambda: 20 in self.steam.requested_packages and backend._games_cache.ready)
+            await backend._update_owned_games()
+            self.assertEqual(expected, sorted(game.game_id for game in self.added_games))
 
     async def test_items_steam_will_not_describe_do_not_block(self):
         self.steam.unknown_apps, self.steam.unknown_packages = {110}, {12}

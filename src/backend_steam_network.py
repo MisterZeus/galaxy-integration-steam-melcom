@@ -32,8 +32,9 @@ from galaxy.api.types import (
 )
 
 from backend_interface import BackendInterface
-from client import normalize_app_id
+from client import CANONICAL_APP_ID_ALIASES, normalize_app_id
 from http_client import HttpClient
+from settings import Settings
 from persistent_cache_state import PersistentCacheState
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
@@ -64,6 +65,7 @@ logger = logging.getLogger(__name__)
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
 GAME_TIMES_TIMEOUT = 60
+UNINTERESTING_TYPES = ("tool", "music", "video") # only counted in the log
 AUTH_STEP_TIMEOUT = 60
 QR_LOGIN_TIMEOUT = 10 * 60
 QR_MIN_POLL_INTERVAL = 1
@@ -86,7 +88,7 @@ class SteamNetworkBackend(BackendInterface):
     def __init__(self, http_client: HttpClient, ssl_context: ssl.SSLContext,
                  persistent_storage_state: PersistentCacheState, persistent_cache: Dict[str, Any], update_user_presence: Callable[[str, UserPresence], None],
                  store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None],
-                 lost_authentication: Callable[[], None]):
+                 lost_authentication: Callable[[], None], settings: Settings = Settings()):
 
         self._add_game : Callable[[Game], None] = add_game
         self._persistent_cache : Dict[str, Any] = persistent_cache
@@ -96,7 +98,7 @@ class SteamNetworkBackend(BackendInterface):
         self._authentication_cache : AuthenticationCache = AuthenticationCache()
         self._user_info_cache : UserInfoCache = UserInfoCache()
 
-        self._games_cache : GamesCache = GamesCache()
+        self._games_cache : GamesCache = GamesCache(settings.import_demos)
         self._translations_cache: Dict[int, Optional[Any]] = dict()
         self._stats_cache :StatsCache = StatsCache()
         self._times_cache : TimesCache = TimesCache()
@@ -519,8 +521,22 @@ class SteamNetworkBackend(BackendInterface):
             self._owned_games_parsed = True
 
         self._save_games_cache()
+        self._log_skipped_apps(owned_games)
 
         return owned_games
+
+    def _log_skipped_apps(self, owned_games: List[Game]):
+        """Account for the difference between Steam's own list and what Galaxy shows."""
+        imported = {game.game_id for game in owned_games}
+        imported.update(dlc.dlc_id for game in owned_games for dlc in game.dlcs)
+        imported.update(alias for alias, app_id in CANONICAL_APP_ID_ALIASES.items() if app_id in imported)
+        skipped = self._games_cache.get_skipped_apps(imported)
+        logger.info(
+            "Imported %d games and skipped %s", len(owned_games),
+            ", ".join(f"{len(app_ids)} {type_}" for type_, app_ids in skipped.items()) or "nothing")
+        for type_, app_ids in skipped.items():
+            if type_ not in UNINTERESTING_TYPES:
+                logger.info("Skipped %s: %s", type_, ", ".join(app_ids))
 
     async def get_subscriptions(self) -> List[Subscription]:
         if not self._owned_games_parsed:

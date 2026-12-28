@@ -71,6 +71,21 @@ Achievements and play times arrive game by game in the background, most recently
 
 The page comes from the plugin itself and can only be opened on your computer. You can end the plugin's access at any time by removing that device in Steam's account settings.
 
+### Demos and Playtests
+
+Demos and playtests are not imported by default. To import them:
+
+1. Close Galaxy and open this file in Notepad. The plugin creates it when it first starts.
+
+   ```text
+   %LOCALAPPDATA%\GOG.com\Galaxy\Configuration\plugins\steam\settings.ini
+   ```
+
+2. Change `import_demos = no` to `import_demos = yes` and save the file.
+3. Start Galaxy.
+
+Tools, soundtracks and videos are never imported, so Steam's total for your library can be higher than Galaxy's. The plugin log shows how many items of each type were skipped.
+
 ## ⚠️ Known Limitations
 
 ### 🏆 Achievement Metadata Depends on GOG Galaxy Servers

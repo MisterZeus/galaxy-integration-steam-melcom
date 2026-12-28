@@ -45,6 +45,7 @@ from galaxy.api.consts import Platform
 from backend_interface import BackendInterface
 from backend_steam_network import SteamNetworkBackend
 from http_client import HttpClient
+from settings import load_settings
 from client import (
     local_games_list,
     get_state_changes,
@@ -113,7 +114,7 @@ class SteamPlugin(Plugin):
         update_user_presence=self.update_user_presence
         add_game=self.add_game
 
-        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication)
+        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication, load_settings())
 
     async def pass_login_credentials(self, step, credentials, cookies):
         result = await self._backend.pass_login_credentials(step, credentials, cookies)
