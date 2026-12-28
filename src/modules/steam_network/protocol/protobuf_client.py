@@ -689,8 +689,6 @@ class ProtobufClient:
             await self._process_license_list(body)
         elif emsg == EMsg.ClientPICSProductInfoResponse:
             await self._process_product_info_response(body)
-        elif emsg == EMsg.ClientAccountInfo:
-            await self._process_account_info(body)
         elif emsg == EMsg.ClientPlayerNicknameList:
             await self._process_user_nicknames(body)
         elif emsg == EMsg.ServiceMethod:
@@ -718,12 +716,6 @@ class ProtobufClient:
             await self._process_packet(data[offset + size_bytes:offset + size_bytes + size])
             offset += size_bytes + size
         logger.debug("Finished processing message Multi")
-
-    async def _process_account_info(self, body):
-        logger.debug("Processing message ClientAccountInfo")
-        #message = CMsgClientAccountInfo()
-        #message.ParseFromString(body)
-        logger.info("Client Account Info Message currently unused. It it redundant")
 
     async def _process_client_logged_off(self, body):
         logger.debug("Processing message ClientLoggedOff")

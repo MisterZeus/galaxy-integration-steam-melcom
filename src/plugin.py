@@ -15,8 +15,7 @@ import subprocess
 import ssl
 import webbrowser
 import time
-from functools import partial
-from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Callable, Type
+from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Type
 
 import traceback
 import certifi
@@ -64,7 +63,6 @@ logger = logging.getLogger(__name__)
 Timestamp = NewType("Timestamp", float)
 
 COOLDOWN_TIME = 5
-AUTH_SETUP_ON_VERSION__CACHE_KEY = "auth_setup_on_version"
 
 def is_windows():
     return platform.system().lower() == "windows"
@@ -124,14 +122,7 @@ class SteamPlugin(Plugin):
         return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication, settings, status)
 
     async def pass_login_credentials(self, step, credentials, cookies):
-        result = await self._backend.pass_login_credentials(step, credentials, cookies)
-        self.__store_current_version_in_cache(key=AUTH_SETUP_ON_VERSION__CACHE_KEY)
-        return result
-
-    def __store_current_version_in_cache(self, key: str):
-        if self.persistent_cache.get(key) != __version__:
-            self.persistent_cache[key] = __version__
-            self.push_cache()
+        return await self._backend.pass_login_credentials(step, credentials, cookies)
 
     async def authenticate(self, stored_credentials=None):
         try:
