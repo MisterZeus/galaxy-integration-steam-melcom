@@ -4,6 +4,12 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Unreleased
+
+- **Documentation:** The README has new sections on settings, privacy, updating, uninstalling and common problems. A new page explains how the plugin works, with diagrams.
+
+---
+
 ## Version 2.6.2-64bit
 
 ### Changed for Version 2.6.2-64bit
