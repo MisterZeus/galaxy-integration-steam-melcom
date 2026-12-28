@@ -26,7 +26,9 @@ from steam_network.protocol.messages import (
 PROTO_MASK = 0x80000000
 ACCOUNT_ID = 1234
 STEAM_ID = 0x0110000100000000 + ACCOUNT_ID
-USER, PASSWORD, GUARD_CODE, TOKEN = "gordon", "correct horse", "ABC12", "refresh-token"
+USER, PASSWORD, GUARD_CODE = "gordon", "correct horse", "ABC12"
+# a login token names its account
+TOKEN = "header.%s.signature" % base64.urlsafe_b64encode(json.dumps({"sub": str(STEAM_ID)}).encode()).decode().rstrip("=")
 
 
 def _prime(bits, rng):
@@ -72,6 +74,8 @@ class FakeSteam:
         self.collections = {"Favourites": [100], "hidden": [110]}
         self.logon_results = []  # results to use before accepting
         self.silent_games = set()
+        self.qr_codes = 0
+        self.qr_answers = []  # what the next polls find: 'waiting', 'renewed', 'scanned', 'expired' or 'approved'
         self.connections = []
         self.logons = 0
         self.requested_packages, self.requested_apps, self.requested_achievements = [], [], []
@@ -84,6 +88,10 @@ class FakeSteam:
     async def __aexit__(self, *_):
         self._server.close()
         await self._server.wait_closed()
+
+    @property
+    def qr_url(self):
+        return f"https://s.team/q/1/{10**18 + self.qr_codes}"
 
     def drop_connections(self):
         for connection in self.connections:
@@ -123,7 +131,9 @@ class FakeSteam:
             await self._handle_product_info(connection, appinfo.CMsgClientPICSProductInfoRequest.FromString(body))
         elif emsg in (EMsg.ServiceMethodCallFromClient, EMsg.ServiceMethodCallFromClientNonAuthed):
             response = self._handle_service_method(header.target_job_name, body)
-            if response is not None:
+            if isinstance(response, tuple):
+                await self.send(connection, EMsg.ServiceMethodResponse, response[1], header, response[0])
+            elif response is not None:
                 await self.send(connection, EMsg.ServiceMethodResponse, response, header)
 
     async def _handle_logon(self, connection, message):
@@ -136,6 +146,11 @@ class FakeSteam:
         await self.send(connection, EMsg.ClientLogOnResponse, response)
         if result == EResult.OK:
             await self.send_licenses(connection)
+
+    async def refuse_idle_connection(self):
+        """Steam does this to every connection that isn't logged in after about a minute."""
+        await self.send(self.connections[-1], EMsg.ClientLogOnResponse,
+                        login.CMsgClientLogonResponse(eresult=EResult.TryAnotherCM))
 
     async def send_licenses(self, connection):
         licenses = clientserver.CMsgClientLicenseList()
@@ -198,6 +213,28 @@ class FakeSteam:
             request = auth.CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request.FromString(body)
             assert request.code == GUARD_CODE
             return auth.CAuthentication_UpdateAuthSessionWithSteamGuardCode_Response()
+
+        if name == "Authentication.BeginAuthSessionViaQR#1":
+            request = auth.CAuthentication_BeginAuthSessionViaQR_Request.FromString(body)
+            assert "GOG Galaxy" in request.device_friendly_name
+            self.qr_codes += 1
+            return auth.CAuthentication_BeginAuthSessionViaQR_Response(
+                client_id=self.qr_codes, challenge_url=self.qr_url, request_id=b"qr", interval=0.01)
+
+        if name == "Authentication.PollAuthSessionStatus#1" and self.qr_codes:
+            request = auth.CAuthentication_PollAuthSessionStatus_Request.FromString(body)
+            assert (request.client_id, request.request_id) == (self.qr_codes, b"qr")
+            answer = self.qr_answers.pop(0) if self.qr_answers else "waiting"
+            response = auth.CAuthentication_PollAuthSessionStatus_Response()
+            if answer == "expired":
+                return EResult.Expired, response
+            if answer == "renewed":
+                self.qr_codes += 1
+                response.new_client_id, response.new_challenge_url = self.qr_codes, self.qr_url
+            response.had_remote_interaction = answer in ("scanned", "approved")
+            if answer == "approved":
+                response.refresh_token, response.account_name = TOKEN, USER
+            return response
 
         if name == "Authentication.PollAuthSessionStatus#1":
             return auth.CAuthentication_PollAuthSessionStatus_Response(refresh_token=TOKEN, account_name=USER)

@@ -4,6 +4,52 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.5.1-64bit
+
+### Fixed for Version 2.5.1-64bit
+
+- **Busy loop while offline:** When the internet connection was lost after a longer session, the plugin tried to reconnect about a thousand times a second and filled its log. It now tries every 20 seconds.
+
+---
+
+## Version 2.5.0-64bit
+
+### Added for Version 2.5.0-64bit
+
+- **Tickbox for demos and playtests:** The first sign-in page has an "Also import demos and playtests" option. It applies to both ways of signing in and is saved in the settings file.
+
+---
+
+## Version 2.4.0-64bit
+
+### Added for Version 2.4.0-64bit
+
+- **Demos and playtests:** Can be imported by setting `import_demos = yes` in the new settings file. Off by default. See the README.
+- **Skipped items in the log:** Each library import logs how many items of each type were skipped, with the app IDs of everything except tools, soundtracks and videos. Expired licenses are listed too.
+
+---
+
+## Version 2.3.1-64bit
+
+First version with fixes from a test with a real Steam account.
+
+### Fixed for Version 2.3.1-64bit
+
+- **Running out of servers:** Steam drops every connection that isn't logged in after about a minute. This no longer counts as a server failure, so taking your time at the sign-in page is safe. If every server failed recently, the plugin tries them again instead of waiting.
+- **Slow first achievement import:** Steam sometimes leaves a few requests unanswered. They are repeated after 10 seconds instead of 30.
+- **Private logs:** The bundled Galaxy library still logged the names and IDs of friends and the full game list. The log now only shows what kind of message was sent and how many items it had.
+- **Smaller logs:** Messages that Steam sends unasked no longer cause warnings, and avoided servers take one line.
+
+---
+
+## Version 2.3.0-64bit
+
+### Added for Version 2.3.0-64bit
+
+- **Sign in with a QR code:** Choose "Sign in with a QR code" in the Steam sign-in window. The code opens in your web browser, and you scan and approve it with the Steam app on your phone. No password is entered on the computer. If the browser doesn't open, the code appears in Galaxy's window. Signing in with a password still works.
+
+---
+
 ## Version 2.2.0-64bit
 
 First version of this fork. **You need to sign in to Steam once more after updating from 2.1.12 or earlier.**

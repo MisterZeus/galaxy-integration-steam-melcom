@@ -2,11 +2,13 @@ import asyncio
 import hashlib
 import logging
 import ssl
+import webbrowser
 from typing import Callable, List, Any, Dict, Union, cast, Optional
 from urllib import parse
 
 from asyncio import Task
 
+from galaxy.api.jsonrpc import ApplicationError
 from galaxy.api.errors import (
     AuthenticationRequired,
     UnknownBackendResponse,
@@ -30,13 +32,15 @@ from galaxy.api.types import (
 )
 
 from backend_interface import BackendInterface
-from client import normalize_app_id
+from client import CANONICAL_APP_ID_ALIASES, normalize_app_id
 from http_client import HttpClient
+from settings import Settings, save_settings
 from persistent_cache_state import PersistentCacheState
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
 from steam_network.games_cache import GamesCache
 from steam_network.local_machine_cache import LocalMachineCache
+from steam_network.qr_login import QrLoginPage
 from steam_network.presence import presence_from_user_info
 from steam_network.protocol.steam_types import ProtoUserInfo  # Imported for user presence updates.
 from steam_network.stats_cache import StatsCache
@@ -53,15 +57,19 @@ from steam_network.w3_hack import (
     does_witcher_3_dlcs_set_resolve_to_GOTY
 )
 
-from steam_network.utils import next_step_response_simple
-from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, TwoFactorMethod
+from steam_network.utils import next_step_response_simple, next_step_response
+from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, QrLoginUri, TwoFactorMethod
 
 logger = logging.getLogger(__name__)
 
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
 GAME_TIMES_TIMEOUT = 60
+UNINTERESTING_TYPES = ("tool", "music", "video") # only counted in the log
 AUTH_STEP_TIMEOUT = 60
+QR_LOGIN_TIMEOUT = 10 * 60
+QR_MIN_POLL_INTERVAL = 1
+QR_PAGE_LINGER = 5 # lets the browser tab show that the login worked
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
 STEAMCOMMUNITY_PROFILE_BASE_URL = "https://steamcommunity.com/profiles/"
@@ -80,7 +88,7 @@ class SteamNetworkBackend(BackendInterface):
     def __init__(self, http_client: HttpClient, ssl_context: ssl.SSLContext,
                  persistent_storage_state: PersistentCacheState, persistent_cache: Dict[str, Any], update_user_presence: Callable[[str, UserPresence], None],
                  store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None],
-                 lost_authentication: Callable[[], None]):
+                 lost_authentication: Callable[[], None], settings: Settings = Settings()):
 
         self._add_game : Callable[[Game], None] = add_game
         self._persistent_cache : Dict[str, Any] = persistent_cache
@@ -90,7 +98,7 @@ class SteamNetworkBackend(BackendInterface):
         self._authentication_cache : AuthenticationCache = AuthenticationCache()
         self._user_info_cache : UserInfoCache = UserInfoCache()
 
-        self._games_cache : GamesCache = GamesCache()
+        self._games_cache : GamesCache = GamesCache(settings.import_demos)
         self._translations_cache: Dict[int, Optional[Any]] = dict()
         self._stats_cache :StatsCache = StatsCache()
         self._times_cache : TimesCache = TimesCache()
@@ -121,6 +129,8 @@ class SteamNetworkBackend(BackendInterface):
             lost_authentication,
         )
         self._steam_run_task : Optional[Task[None]] = None
+        self._qr_login_task : Optional[Task[None]] = None
+        self._qr_login_page : Optional[QrLoginPage] = None
 
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
         self._owned_games_parsed : bool = False
@@ -142,6 +152,7 @@ class SteamNetworkBackend(BackendInterface):
             self._persistent_storage_state.modified = True
 
     async def shutdown(self):
+        await self._stop_qr_login()
         await self._websocket_client.close()
         await self._websocket_client.wait_closed()
 
@@ -190,7 +201,6 @@ class SteamNetworkBackend(BackendInterface):
             result = await self._websocket_client.request_auth(mode, AUTH_STEP_TIMEOUT, **params)
         except TimeoutError:
             raise BackendTimeout()
-        logger.info("Login step %s: %r", mode, result)
         return result
 
     def _get_mobile_confirm_kwargs(self, allowed_methods: List[tuple[TwoFactorMethod, str]]):
@@ -207,10 +217,33 @@ class SteamNetworkBackend(BackendInterface):
 
         return fallbackData
 
+    def _login_page(self, errored: bool = False, **kwargs: str) -> NextStep:
+        import_demos = "yes" if self._games_cache.import_demos else "no"
+        return next_step_response_simple(DisplayUriHelper.LOGIN, errored, import_demos=import_demos, **kwargs)
+
+    def _apply_import_demos(self, end_uri: str):
+        """Take over the tickbox on the first sign-in page. The pages after it don't send one."""
+        choice = parse.parse_qs(parse.urlsplit(end_uri).query).get("import_demos", [""])[0]
+        import_demos = {"yes": True, "no": False}.get(choice, self._games_cache.import_demos)
+        if import_demos != self._games_cache.import_demos:
+            self._games_cache.import_demos = import_demos # applies now, even if it can't be saved
+            save_settings(Settings(import_demos=import_demos))
+
     async def pass_login_credentials(self, step, credentials: Dict[str, str], cookies):
         end_uri = credentials["end_uri"]
+        self._apply_import_demos(end_uri)
 
-        if (DisplayUriHelper.LOGIN.EndUri() in end_uri):
+        if self._steam_run_task is None or self._steam_run_task.done():
+            await self._start_session() # an earlier attempt ended it
+
+        if parse.urlsplit(end_uri).path.endswith("/" + QrLoginUri.START):
+            return await self._start_qr_login()
+        elif end_uri.endswith("/" + QrLoginUri.PASSWORD):
+            await self._stop_qr_login()
+            return self._login_page()
+        elif end_uri.endswith("/" + QrLoginUri.APPROVED):
+            return await self._finish_qr_login()
+        elif (DisplayUriHelper.LOGIN.EndUri() in end_uri):
             return await self._handle_login_finished(credentials)
         elif (DisplayUriHelper.TWO_FACTOR_MAIL.EndUri() in end_uri):
             return await self._handle_steam_guard(credentials, TwoFactorMethod.EmailCode, DisplayUriHelper.TWO_FACTOR_MAIL)
@@ -238,7 +271,7 @@ class SteamNetworkBackend(BackendInterface):
         parsed_url = parse.urlsplit(credentials["end_uri"])
         params = parse.parse_qs(parsed_url.query)
         if ("password" not in params or "username" not in params):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
+            return self._login_page(True)
         user = params["username"][0]
         pws = self.sanitize_string(params["password"][0])
 
@@ -263,7 +296,7 @@ class SteamNetworkBackend(BackendInterface):
             else:
                 raise UnknownBackendResponse()
         else:
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
+            return self._login_page(True)
 
     async def _handle_steam_guard(self, credentials: Dict[str, str], method: TwoFactorMethod, fallback: DisplayUriHelper) -> Union[NextStep, Authentication]:
         parsed_url: parse.SplitResult = parse.urlsplit(credentials["end_uri"])
@@ -275,7 +308,7 @@ class SteamNetworkBackend(BackendInterface):
         if (result == UserActionRequired.NoActionConfirmLogin):
             return await self._handle_steam_guard_check(fallback, False)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true")
+            return self._login_page(True, expired="true")
         elif (result == UserActionRequired.InvalidAuthData):
             return next_step_response_simple(fallback, True)
         else:
@@ -304,7 +337,7 @@ class SteamNetworkBackend(BackendInterface):
                 logger.info("Mobile code 2FA failed, likely expired. Could also be wrong code, as steam seems to give the same response.")
             return next_step_response_simple(fallback, True, **kwargs)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true", **kwargs)
+            return self._login_page(True, expired="true", **kwargs)
         else:
             raise UnknownBackendResponse()
 
@@ -336,14 +369,83 @@ class SteamNetworkBackend(BackendInterface):
             logger.warning("User Info Cache not initialized after normal login. Unexpected")
             raise UnknownBackendResponse()
 
-    async def authenticate(self, stored_credentials=None):
+    async def _start_session(self):
         if self._steam_run_task is not None:
             # Galaxy asks again after a lost or failed login. The previous session must not get in the way.
             await self._cancel_task(self._steam_run_task)
             await self._websocket_client.disconnect()
         self._steam_run_task = asyncio.create_task(self._websocket_client.run())
+
+    async def _start_qr_login(self) -> NextStep:
+        """Show a QR code in the user's web browser, while Galaxy's window waits for the approval."""
+        await self._stop_qr_login()
+        page = QrLoginPage()
+        try:
+            await page.start()
+        except OSError:
+            logger.exception("Cannot show the QR code")
+            return self._login_page()
+        self._qr_login_page = page
+        self._qr_login_task = asyncio.create_task(self._run_qr_login(page))
+        return next_step_response(page.window_url, QrLoginUri.REGEX)
+
+    async def _run_qr_login(self, page: QrLoginPage):
+        try:
+            try:
+                opened = await asyncio.get_running_loop().run_in_executor(None, webbrowser.open, page.browser_url)
+            except Exception:
+                logger.exception("Cannot open the web browser")
+                opened = False
+            if not opened:
+                page.browser_did_not_open()
+
+            async with asyncio.timeout(QR_LOGIN_TIMEOUT):
+                while not await self._wait_for_qr_approval(page):
+                    pass # the code expired or was refused, so show a new one
+            page.show_approved()
+        except TimeoutError:
+            page.show_failure("Nobody scanned the code in time.")
+        except ApplicationError as error:
+            logger.warning("QR login failed: %r", error)
+            page.show_failure("Steam didn't answer.")
+        except Exception:
+            logger.exception("QR login failed")
+            page.show_failure("Something went wrong.")
+
+    async def _wait_for_qr_approval(self, page: QrLoginPage) -> bool:
+        await self._request_auth(AuthCall.QR_BEGIN)
+        while True:
+            login = self._websocket_client.qr_login
+            page.show_code(login.challenge_url, login.scanned)
+            await asyncio.sleep(max(login.interval, QR_MIN_POLL_INTERVAL))
+            result = await self._request_auth(AuthCall.QR_POLL)
+            if result == UserActionRequired.NoActionConfirmToken:
+                return True
+            if result == UserActionRequired.TwoFactorExpired:
+                return False
+
+    async def _finish_qr_login(self) -> Union[NextStep, Authentication]:
+        if not self._user_info_cache.is_initialized():
+            await self._stop_qr_login()
+            return self._login_page()
+        authentication = await self._finish_auth_process()
+        if self._qr_login_page is not None:
+            asyncio.get_running_loop().call_later(QR_PAGE_LINGER, self._qr_login_page.close)
+        return authentication
+
+    async def _stop_qr_login(self):
+        if self._qr_login_task is not None:
+            await self._cancel_task(self._qr_login_task)
+            self._qr_login_task = None
+        if self._qr_login_page is not None:
+            self._qr_login_page.close()
+            self._qr_login_page = None
+
+    async def authenticate(self, stored_credentials=None):
+        await self._stop_qr_login()
+        await self._start_session()
         if stored_credentials is None:
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
         else:
             return await self._authenticate_with_stored_credentials(stored_credentials)
 
@@ -356,12 +458,12 @@ class SteamNetworkBackend(BackendInterface):
             if (result != UserActionRequired.NoActionRequired):
                 logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
                 self._user_info_cache.Clear()
-                return next_step_response_simple(DisplayUriHelper.LOGIN)
+                return self._login_page()
             else:
                 return self._authentication_from_cache()
         else:
             logger.warning("User Info Cache not initialized properly. Falling back to normal login.")
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
 
     def _authentication_from_cache(self) -> Authentication:
         steam_id = self._user_info_cache.steam_id
@@ -432,8 +534,22 @@ class SteamNetworkBackend(BackendInterface):
             self._owned_games_parsed = True
 
         self._save_games_cache()
+        self._log_skipped_apps(owned_games)
 
         return owned_games
+
+    def _log_skipped_apps(self, owned_games: List[Game]):
+        """Account for the difference between Steam's own list and what Galaxy shows."""
+        imported = {game.game_id for game in owned_games}
+        imported.update(dlc.dlc_id for game in owned_games for dlc in game.dlcs)
+        imported.update(alias for alias, app_id in CANONICAL_APP_ID_ALIASES.items() if app_id in imported)
+        skipped = self._games_cache.get_skipped_apps(imported)
+        logger.info(
+            "Imported %d games and skipped %s", len(owned_games),
+            ", ".join(f"{len(app_ids)} {type_}" for type_, app_ids in skipped.items()) or "nothing")
+        for type_, app_ids in skipped.items():
+            if type_ not in UNINTERESTING_TYPES:
+                logger.info("Skipped %s: %s", type_, ", ".join(app_ids))
 
     async def get_subscriptions(self) -> List[Subscription]:
         if not self._owned_games_parsed:
