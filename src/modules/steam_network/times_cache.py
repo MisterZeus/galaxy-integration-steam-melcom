@@ -28,6 +28,10 @@ class TimesCache(ProtoCache):
         self._times_imported = finished
         self._update_ready_state()
 
+    def abort_game_times_import(self):
+        """Give up on the current import, so that the next one can start."""
+        self.times_import_finished(True)
+
     def update_time(self, game_id, time_played, last_played):
         if game_id not in self._info_map:
             self._info_map[game_id] = dict()

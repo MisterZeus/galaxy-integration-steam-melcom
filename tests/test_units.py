@@ -1,0 +1,151 @@
+import asyncio
+import json
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+from tests import SRC
+
+import vdf
+
+import client
+import plugin
+from galaxy.api.errors import BackendNotAvailable, NetworkError
+from http_client import HttpClient
+from steam_network import secure_credential_storage
+from steam_network.appinfo import parse_app_info
+from steam_network.games_cache import GamesCache
+
+
+def steam_license(package_id, shared=False, change_number=1):
+    return types.SimpleNamespace(
+        license=types.SimpleNamespace(package_id=package_id, change_number=change_number), shared=shared)
+
+
+class AppInfoTest(unittest.TestCase):
+    def dump(self, common, **sections):
+        return vdf.dumps({"appinfo": {"appid": "1", "common": common, **sections}}, pretty=True)
+
+    def test_reads_same_values_as_full_parser(self):
+        for title in ("Portal", 'The "Best" Game', "back\\slash", "{braces}", "two\nlines", "Ōkami", "tab\there"):
+            text = self.dump({"clienticon": "x", "name": title, "type": "Game", "languages": {"name": "wrong"}},
+                             config={"launch": {"0": {"type": "wrong"}}}, extended={"developer": "d"})
+            self.assertEqual(vdf.loads(text)["appinfo"]["common"]["name"], parse_app_info(text).title)
+            self.assertEqual("game", parse_app_info(text).type)
+
+    def test_dlc_parent(self):
+        common = {"name": "Extra", "type": "DLC", "parent": "7"}
+        self.assertEqual("8", parse_app_info(self.dump(common, extended={"DLCForAppID": "8"})).parent)
+        self.assertEqual("7", parse_app_info(self.dump(common)).parent)
+
+    def test_no_name(self):
+        self.assertIsNone(parse_app_info('"appinfo"\n{\n"appid" "5"\n"public_only" "1"\n}\n'))
+
+    def test_unquoted_text_uses_full_parser(self):
+        self.assertEqual("Quake", parse_app_info("appinfo\n{\ncommon\n{\nname Quake\ntype game\n}\n}\n").title)
+
+
+class GamesCacheTest(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_cache_of_original_plugin(self):
+        legacy = json.dumps({"version": "1.0.0", "licenses": json.dumps({
+            "licenses": [{"package_id": "10", "shared": False, "app_ids": ["100"]}],
+            "apps": {"100": {"appid": "100", "title": "Half-Life", "type": "game", "parent": None}}})})
+        cache = GamesCache()
+        cache.loads(legacy)
+        self.assertEqual(["Half-Life"], [app.title for app in cache.get_owned_games()])
+        self.assertEqual(1, len(cache.start_packages_import([steam_license(10)])))
+
+    async def test_damaged_cache_is_ignored(self):
+        for damaged in ("", "[]", "{", '{"version": "2.0.0"}', '{"version": "2.0.0", "licenses": [[1]], "apps": []}'):
+            cache = GamesCache()
+            cache.loads(damaged)
+            self.assertEqual([], cache.get_owned_games())
+
+
+class PluginTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_is_not_pushed_every_second(self):
+        steam = plugin.SteamPlugin(mock.Mock(), mock.Mock(), "token")
+        steam.handshake_complete()
+        steam.push_cache = mock.Mock()
+        for _ in range(5):
+            steam._persistent_storage_state.modified = True
+            await asyncio.sleep(0)
+            steam.tick()
+            await asyncio.sleep(0)
+        self.assertEqual(1, steam.push_cache.call_count)
+        await steam.shutdown()
+        self.assertEqual(2, steam.push_cache.call_count)
+
+    async def test_shutdown_before_handshake(self):
+        await plugin.SteamPlugin(mock.Mock(), mock.Mock(), "token").shutdown()
+
+    async def test_all_features_are_still_offered(self):
+        steam = plugin.SteamPlugin(mock.Mock(), mock.Mock(), "token")
+        self.assertEqual({
+            "ImportOwnedGames", "ImportAchievements", "ImportGameTime", "ImportFriends", "ImportGameLibrarySettings",
+            "ImportUserPresence", "ImportSubscriptions", "ImportSubscriptionGames", "ImportInstalledGames",
+            "ImportLocalSize", "LaunchGame", "InstallGame", "UninstallGame", "ShutdownPlatformClient",
+        }, {feature.value for feature in steam.features})
+        await steam.shutdown()
+
+
+class LocalSizeTest(unittest.TestCase):
+    def test_sizes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def manifest(app_id, flags, text='"AppState" {{\n"StateFlags" "{}"\n"SizeOnDisk" "50"\n"BytesDownloaded" "20"\n}}'):
+                pathlib.Path(folder, f"appmanifest_{app_id}.acf").write_text(text.format(flags))
+            manifest(1, 4)
+            manifest(2, 1026)
+            manifest(3, 4, "broken")
+            with mock.patch.object(client, "get_library_folders", return_value=[folder]):
+                self.assertEqual({"1": 50, "2": 20, "3": None}, client.get_local_sizes())
+
+
+class HttpClientTest(unittest.IsolatedAsyncioTestCase):
+    async def fetch(self, response):
+        async def serve(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(response)
+            await writer.drain()
+            writer.close()
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with mock.patch.dict("os.environ", {"no_proxy": "127.0.0.1"}):
+                return await HttpClient(None).get_json(f"http://127.0.0.1:{port}/")
+
+    async def test_responses(self):
+        self.assertEqual({"a": 1}, await self.fetch(b'HTTP/1.0 200 OK\r\n\r\n{"a": 1}'))
+        with self.assertRaises(BackendNotAvailable):
+            await self.fetch(b"HTTP/1.0 503 Busy\r\n\r\n")
+        with self.assertRaises(NetworkError):
+            await self.fetch(b"")
+
+
+class CredentialStorageTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "DPAPI is part of Windows")
+    def test_dpapi(self):
+        credentials = {"refresh_token": "secret-token", "persona_name": "Gördon"}
+        stored = secure_credential_storage.encrypt_credentials(credentials)
+        self.assertNotIn("secret-token", json.dumps(stored))
+        self.assertEqual(credentials, secure_credential_storage.decrypt_credentials(json.loads(json.dumps(stored))))
+        stored["data"] = stored["data"][:-8] + "AAAAAAA="
+        with self.assertRaises(secure_credential_storage.CredentialStorageError):
+            secure_credential_storage.decrypt_credentials(stored)
+
+    def test_login_of_original_plugin_is_refused(self):
+        with self.assertRaises(secure_credential_storage.CredentialStorageError):
+            secure_credential_storage.decrypt_credentials({"_format_version": "v3_encrypted"})
+
+
+class DependenciesTest(unittest.TestCase):
+    def test_removed_libraries_are_not_imported(self):
+        removed = ("aiohttp", "yarl", "rsa", "cryptography", "dataclasses_json", "marshmallow", "websockets.legacy")
+        self.assertEqual([], [name for name in removed if name in sys.modules])
+        self.assertTrue((SRC / "modules" / "steam_network").is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()

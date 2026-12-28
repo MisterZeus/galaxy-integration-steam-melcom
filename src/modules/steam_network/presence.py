@@ -23,7 +23,7 @@ async def _translate_presence(user_info, status : str , token_list):
                     current_depth = 0
                     while replaced:
                         if current_depth >= max_depth:
-                            logger.info(f"Unable to resolve rich presence translation for {user_info}")
+                            logger.debug("Unable to resolve rich presence translation")
                             return None
                         current_depth += 1
                         replaced = False
@@ -69,7 +69,6 @@ async def presence_from_user_info(user_info: ProtoUserInfo, translations_cache: 
 
     status = None
     if user_info.rich_presence is not None:
-        logger.info(f"Attempting to resolve rich presence from {user_info}")
         check_for_params = r"%.*%"
         status = user_info.rich_presence.get("steam_display")
         if not status:
@@ -82,13 +81,13 @@ async def presence_from_user_info(user_info: ProtoUserInfo, translations_cache: 
                     try:
                         status = await asyncio.wait_for(_translate_presence(user_info, status, translation_tokens), timeout=1)
                     except asyncio.TimeoutError:
-                        logger.info(f"Timed out translating presence {user_info.rich_presence} using {translation_tokens}")
+                        logger.info("Timed out translating presence")
                         status = None
                 elif "#" in status or re.findall(check_for_params, status):
-                    logger.info(f"Skipping not simple rich presence status {status}")
+                    logger.debug("Skipping not simple rich presence status")
                     status = None
             except Exception as e:
-                logger.info(f"Unable to translate rich presence {status} due to  {repr(e)}")
+                logger.info("Unable to translate rich presence due to %r", e)
                 status = None
 
     return UserPresence(
