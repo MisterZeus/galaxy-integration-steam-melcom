@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Any, Callable, List, TYPE_CHECKING, Optional, Tuple, Dict
 
-from galaxy.api.errors import BackendTimeout
+from galaxy.api.errors import BackendTimeout, UnknownBackendResponse
 
 from .steam_public_key import SteamPublicKey
 from .steam_auth_polling_data import SteamPollingData
@@ -24,6 +24,7 @@ from .utils import get_os, translate_error
 from .machine_id import machine_id
 
 from .protocol.messages.steammessages_auth_pb2 import (
+    CAuthentication_BeginAuthSessionViaQR_Response,  # pyright: ignore[reportAttributeAccessIssue]
     CAuthentication_BeginAuthSessionViaCredentials_Response,  # pyright: ignore[reportAttributeAccessIssue]
     CAuthentication_PollAuthSessionStatus_Response,  # pyright: ignore[reportAttributeAccessIssue]
 )
@@ -66,6 +67,7 @@ class ProtocolClient:
         #new auth
         self._protobuf_client.rsa_handler = self._rsa_handler
         self._protobuf_client.login_handler = self._login_handler
+        self._protobuf_client.qr_login_handler = self._qr_login_handler
         self._protobuf_client.two_factor_update_handler = self._two_factor_update_handler
         self._protobuf_client.poll_status_handler = self._poll_handler
         #old auth
@@ -90,6 +92,7 @@ class ProtocolClient:
         self._auth_lost_handler = None
         self._rsa_future: Optional[Future] = None
         self._login_future: Optional[Future] = None
+        self._qr_login_future: Optional[Future] = None
         self._two_factor_future: Optional[Future] = None
         self._poll_future: Optional[Future] = None
         self._token_login_future: Optional[Future] = None
@@ -189,6 +192,33 @@ class ProtocolClient:
             self._login_future.set_result((result, data))
         else:
             logger.warning("NO LOGIN FUTURE SET")
+
+    async def begin_qr_login(self) -> CAuthentication_BeginAuthSessionViaQR_Response:
+        self._qr_login_future = asyncio.get_running_loop().create_future()
+        await self._protobuf_client.log_on_qr(get_os())
+        (result, message) = await self._qr_login_future
+        self._qr_login_future = None
+        if result != EResult.OK or not message.challenge_url:
+            raise translate_error(result) if result != EResult.OK else UnknownBackendResponse()
+        return message
+
+    async def _qr_login_handler(self, result: EResult, message: CAuthentication_BeginAuthSessionViaQR_Response):
+        if self._qr_login_future is not None:
+            self._qr_login_future.set_result((result, message))
+        else:
+            logger.warning("NO QR LOGIN FUTURE SET")
+
+    async def poll_qr_login(self, client_id: int, request_id: bytes, auth_lost_handler: Callable) -> Optional[CAuthentication_PollAuthSessionStatus_Response]:
+        """Return the state of a QR login, or None when its code can no longer be used."""
+        self._poll_future = asyncio.get_running_loop().create_future()
+        await self._protobuf_client.poll_auth_status(client_id, request_id)
+        (result, message) = await self._poll_future
+        self._poll_future = None
+        if result != EResult.OK:
+            logger.info("The QR code has expired or was refused, result: %s", result)
+            return None
+        self._auth_lost_handler = auth_lost_handler
+        return message
 
     async def update_two_factor(self, client_id: int, steam_id:int, code: str, method: TwoFactorMethod, auth_lost_handler:Callable) -> UserActionRequired:
         loop = asyncio.get_running_loop()

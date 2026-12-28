@@ -29,6 +29,16 @@ class AuthCall:
     UPDATE_TWO_FACTOR = 'two-factor-update'
     POLL_TWO_FACTOR =   'poll-two-factor'
     TOKEN =              'token'
+    QR_BEGIN =           'qr-begin'
+    QR_POLL =            'qr-poll'
+
+class QrLoginUri:
+    """Addresses at which Galaxy closes the sign-in window and hands over to the plugin."""
+    START =    'qr_start_finished'
+    APPROVED = 'qr_approved_finished'
+    PASSWORD = 'qr_password_finished'
+
+    REGEX = '.*/(' + '|'.join((START, APPROVED, PASSWORD)) + ')$'
 
 class DisplayUriHelper(enum.Enum):
     LOGIN = 0
@@ -90,7 +100,9 @@ class DisplayUriHelper(enum.Enum):
              return 'login_finished'
 
     def GetEndUriRegex(self):
-        if (self != self.TWO_FACTOR_CONFIRM):
+        if (self == self.LOGIN):
+            return ".*(" + self.EndUri() + "|" + QrLoginUri.START + ").*"
+        elif (self != self.TWO_FACTOR_CONFIRM):
             return ".*" + self.EndUri() + ".*"
         else:
             return ".*(" + self.EndUri() + "|" + self.TWO_FACTOR_MAIL.EndUri() + "|" + self.TWO_FACTOR_MOBILE.EndUri() + ").*"
