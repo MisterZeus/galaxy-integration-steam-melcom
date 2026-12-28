@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Collection, Dict, Iterable, List, Optional, Set
+from typing import Any, Collection, Dict, FrozenSet, Iterable, List, Optional, Set
 import json
 import logging
 import time
@@ -41,7 +41,7 @@ class GamesCache(ProtoCache):
 
     def __init__(self, import_demos: bool = False):
         super().__init__()
-        self._game_types = frozenset(("game",)) | (DEMO_TYPES if import_demos else frozenset())
+        self.import_demos = import_demos
         self._licenses: Dict[str, License] = {}
         self._apps: Dict[str, App] = {}
         self._refreshed_at: float = 0.0
@@ -57,6 +57,10 @@ class GamesCache(ProtoCache):
     @property
     def version(self):
         return self._VERSION
+
+    @property
+    def _game_types(self) -> FrozenSet[str]:
+        return DEMO_TYPES | {"game"} if self.import_demos else frozenset(("game",))
 
     # importing
 
