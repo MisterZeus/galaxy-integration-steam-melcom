@@ -6,6 +6,9 @@ This plugin imports your Steam library into GOG Galaxy 2.1+ 64-bit. Based on the
 >
 > This integration is free and will remain free. If you'd like to support my work, you're welcome to [☕ buy me a coffee through PayPal](https://paypal.me/melcom2630). Support is entirely optional and always appreciated.
 
+> [!NOTE]
+> This is a fork of [melcom's plugin](https://github.com/melcom-creations/galaxy-integration-steam) that fixes lost connections, speeds up syncing and needs fewer libraries. See the [changelog](CHANGELOG.md) for details. Please report problems with this version here, not to melcom.
+
 The steps below are for Windows. Dependencies are bundled; no separate Python installation is needed.
 
 [Installation](#-installation) | [First Start](#-first-start-and-initial-sync) | [Troubleshooting](#-troubleshooting) | [Support & Feedback](#-support--feedback)
@@ -14,32 +17,21 @@ The steps below are for Windows. Dependencies are bundled; no separate Python in
 
 * Imports your owned Steam games into GOG Galaxy
 * Links owned DLCs to their parent games
-* Syncs base-game and DLC achievements through Steam's current Player service
+* Syncs achievements, including those of DLCs, through Steam's current Player service
 * Syncs game time
 * Detects locally installed Steam games
 * Launches, installs, and uninstalls games through Steam
-* Processes large Steam license sets in bounded batches
+* Logs in again by itself after a lost connection
+* Protects your saved Steam login with Windows' own encryption
 
 > [!NOTE]
-> macOS compatibility may be technically possible, but it is currently untested because I do not have access to a Mac. If you use macOS and would like to help test the integration, feel free to contact me.
+> The plugin is built for Windows. macOS is untested, and there you would have to sign in to Steam every time, because the login is only saved on Windows.
 
 ## 📦 Installation
 
-### 🔄 Automatic Installation with Plugin Updater (Recommended)
-
-Use the [melcom GOG Galaxy Plugin Updater](https://github.com/melcom-creations/galaxy-integrations-64bit/tree/main/tools/melcom-galaxy_plugin_updater) to install or update the integration.
-
-1. Download and extract the Plugin Updater.
-2. Double-click `update-plugins.bat`.
-3. Select your preferred language and follow the displayed instructions.
-
-When installing the Steam integration, the updater can also offer optional automatic startup support for [Steam Achievement Notifier](https://github.com/SteamAchievementNotifier/SteamAchievementNotifier).
-
-### 📂 Manual Installation
-
 1. Close GOG Galaxy completely, including the system tray application.
-2. Download the [latest release package](https://github.com/melcom-creations/galaxy-integration-steam/releases/latest).
-3. Extract the plugin folder from the ZIP archive into:
+2. Get the ZIP archive. To build it from this repository, run `python build.py` (Python 3.13, nothing else needed).
+3. Move any existing `steam_...` folder out of the folder below, then extract the plugin folder from the ZIP archive into it:
 
    ```text
    %localappdata%\GOG.com\Galaxy\plugins\installed\
@@ -54,6 +46,8 @@ Place `manifest.json` directly inside this folder, without an extra nested plugi
 > [!IMPORTANT]
 > Do not place backup copies of this plugin inside the `plugins\installed` directory. GOG Galaxy scans every folder inside this directory during startup, so duplicate plugin folders can cause GUID conflicts or load an outdated version.
 
+melcom's Plugin Updater ignores this version, so it won't replace it.
+
 **Next step:** Continue with [First Start and Initial Sync](#-first-start-and-initial-sync).
 
 ## 🚀 First Start and Initial Sync
@@ -66,7 +60,7 @@ For the first synchronization after installing or updating the plugin:
 4. Open the account menu in the top-right corner and select **Sync integrations**.
 5. Wait until the synchronization has finished.
 
-Achievement and game-time imports run in the background. Large libraries can take several minutes to finish even after Galaxy accepts the synchronization request. Missing or unsuccessful Steam achievement responses are retried automatically, with up to three attempts per AppID. If those attempts fail, previously confirmed results from the current session are retained; games without confirmed data report an import timeout and can be retried with another synchronization.
+Achievements and play times arrive game by game in the background, most recently played games first. The first synchronization takes longest: later ones only ask Steam about games you have played since. A game that Steam doesn't answer for is tried three times, and again at the next synchronization.
 
 ## ⚠️ Known Limitations
 
@@ -87,7 +81,8 @@ Restart Galaxy and the store app and try one synchronization. If the problem rem
 1. Close GOG Galaxy completely, including the system tray application.
 2. Open `%ProgramData%\GOG.com\Galaxy\logs\`. Move the existing `plugin-steam-ca27391f-2675-49b1-92c0-896d43afa4f8.log` to a backup folder outside this directory, if present. Leave other logs in place.
 3. Start Steam. Start Galaxy, reproduce the problem once, then close Galaxy completely to finish writing the log.
-4. Send the newly created plugin log, not the entire folder. Include the plugin and Galaxy versions, your steps, the expected and actual result, and whether the problem can be reproduced.
+4. Check the log for anything you don't want to share. It should not contain names or your login, but it does contain some app IDs.
+5. Send the newly created plugin log, not the entire folder. Include the plugin and Galaxy versions, your steps, the expected and actual result, and whether the problem can be reproduced.
 
 See [Support & Feedback](#-support--feedback) for contact options.
 
@@ -102,6 +97,14 @@ Use this only if restarting and synchronizing do not help, or when requested for
 5. Start Steam. Start Galaxy, reconnect if necessary, and select **Sync integrations** once. Wait until it finishes.
 
 To undo: close Galaxy, rename the new database to an unused backup name, then restore the saved database's original name. Never restore it while Galaxy is running.
+
+## 🧪 Development
+
+`src` is the complete plugin, including its libraries in `src/modules`. To run the tests, which use a simulated Steam server:
+
+```text
+python -S -m unittest discover -t . -s tests
+```
 
 ## 🙏 Credits
 
@@ -129,7 +132,7 @@ This integration is based on and inspired by several open-source projects and co
 * [rcpoison/steam-scraper](https://github.com/rcpoison/steam-scraper)
 * [chmccc/steam-scraper](https://github.com/chmccc/steam-scraper)
 
-## ❤️ Special Thanks
+## ❤️ Special Thanks from melcom
 
 I want to take a moment to thank the people who kept me going during this intense development phase:
 
@@ -145,12 +148,6 @@ Thank you all for having my back!
 
 ## 🤝 Support & Feedback
 
-**GitHub Issues are intentionally disabled.** Health-related limitations prevent me from reliably managing separate issue trackers across all of my plugin repositories.
+This version is maintained at [MisterZeus/galaxy-integration-steam-melcom](https://github.com/MisterZeus/galaxy-integration-steam-melcom). Please don't contact melcom about it.
 
-Before contacting me, follow [Troubleshooting](#-troubleshooting) and prepare a fresh Steam plugin log with a detailed description.
-
-* **GOG:** Send me a message or add me as a friend through my [GOG profile](https://www.gog.com/u/melcom).
-* **Email:** `melcom @ gmx.net`
-* **Discord:** `.melcom` - the leading dot is part of the username. You can send me a message or add me as a friend.
-
-Logs can be attached directly or shared through Dropbox or OneDrive. Response times may vary depending on my health and available development time. Thank you for your understanding.
+Before reporting a problem, follow [Troubleshooting](#-troubleshooting) and prepare a fresh Steam plugin log with a detailed description.
