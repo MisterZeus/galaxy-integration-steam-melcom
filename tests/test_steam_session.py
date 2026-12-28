@@ -1,9 +1,10 @@
 import asyncio
+import re
 import tempfile
 import time
 import unittest
 from unittest import mock
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from tests.fake_steam import FakeSteam, GUARD_CODE, PASSWORD, STEAM_ID, USER
 
@@ -15,6 +16,7 @@ import backend_steam_network
 from backend_steam_network import SteamNetworkBackend
 from persistent_cache_state import PersistentCacheState
 from settings import Settings, load_settings, settings_path
+from status import StatusReporter, status_path
 from steam_network import secure_credential_storage, websocket_client
 from steam_network.protocol import protobuf_client
 from steam_network.protocol.consts import EResult
@@ -30,7 +32,7 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.steam = await self.enterAsyncContext(FakeSteam())
         self.cache, self.credentials, self.added_games, self.lost = {}, None, [], 0
-        self.backends = []
+        self.backends, self.popups = [], []
         # DPAPI has its own test, which needs Windows
         self.enterContext(mock.patch.object(secure_credential_storage, "_dpapi", lambda _, data: data[::-1]))
         self.enterContext(mock.patch.object(websocket_client, "RECONNECT_INTERVAL_SECONDS", 0.05))
@@ -53,7 +55,8 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         http_client = mock.Mock()
         backend = SteamNetworkBackend(
             http_client, None, PersistentCacheState(), self.cache,
-            mock.Mock(), store, self.added_games.append, lost, settings)
+            mock.Mock(), store, self.added_games.append, lost, settings,
+            StatusReporter(lambda text, warning: self.popups.append(text)))
 
         async def servers(_cell_id):
             yield self.steam.address
@@ -71,9 +74,17 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("steamauthenticator", step.auth_params["start_uri"])
         result = await backend.pass_login_credentials("", {
             "end_uri": "x/two_factor_mobile_finished?" + urlencode({"code": GUARD_CODE})}, [])
+        result = await self.leave_summary(backend, result)
         self.assertEqual(result, Authentication(str(STEAM_ID), USER))
         backend.tick()
         return backend
+
+    async def leave_summary(self, backend, step):
+        self.assertIn("signed_in.html", step.auth_params["start_uri"])
+        self.assertNotRegex(step.auth_params["start_uri"], step.auth_params["end_uri_regex"])
+        end_uri = "file:///C:/signed_in_finished"
+        self.assertRegex(end_uri, step.auth_params["end_uri_regex"])
+        return await backend.pass_login_credentials("", {"end_uri": end_uri}, [])
 
     async def start_qr_login(self):
         backend = self.start()
@@ -125,6 +136,7 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(end_uri, step["end_uri_regex"])
         self.assertNotRegex(step["start_uri"], step["end_uri_regex"])
         result = await backend.pass_login_credentials("", {"end_uri": end_uri}, [])
+        result = await self.leave_summary(backend, result)
         self.assertEqual(Authentication(str(STEAM_ID), USER), result)
         self.assertEqual(2, len(await backend.get_owned_games()))
         backend.tick()
@@ -445,6 +457,138 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_before_login(self):
         await self.start().shutdown()
         self.backends.clear()
+
+    # status messages
+
+    @staticmethod
+    def library_text(step):
+        return parse_qs(urlsplit(step.auth_params["start_uri"]).query)["library"][0]
+
+    async def test_messages_at_sign_in_and_start_up(self):
+        self.add_other_apps()
+        with mock.patch.object(backend_steam_network, "next_step_response",
+                               wraps=backend_steam_network.next_step_response) as pages:
+            backend = await self.log_in()
+        self.assertEqual("Found 2 games to import. Ignoring 1 demo, 1 playtest, 1 soundtrack, 1 tool and 1 other.",
+                         parse_qs(urlsplit(pages.call_args.args[0]).query)["library"][0])
+        await backend.get_owned_games()
+        self.assertEqual([], self.popups)  # the window has just said it
+
+        backend = await self.restart()
+        self.assertEqual([], self.popups)
+        await backend.get_owned_games()
+        await backend.get_owned_games()  # a sync that finds nothing new is silent
+        self.assertEqual([
+            "Signed in to Steam with your saved login. Imported 2 of 7 items. "
+            "Ignored 1 demo, 1 playtest, 1 soundtrack, 1 tool and 1 other."], self.popups)
+
+    async def test_sign_in_does_not_wait_for_a_slow_library(self):
+        with mock.patch.object(backend_steam_network, "SIGNED_IN_PAGE_TIMEOUT", 0.05), \
+                mock.patch.object(self.steam, "_handle_product_info", mock.AsyncMock()):
+            backend, _ = await self.start_qr_login()
+            self.steam.qr_answers = ["approved"]
+            await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+            step = await backend.pass_login_credentials("", {"end_uri": "http://x/qr_approved_finished"}, [])
+        self.assertEqual("Your library is still loading.", self.library_text(step))
+        await self.leave_summary(backend, step)
+        with mock.patch.object(backend_steam_network, "GAME_CACHE_IS_READY_TIMEOUT", 0.05):
+            await backend.get_owned_games()
+        self.assertTrue(self.popups[0].startswith("Signed in to Steam. Imported 0 of "), self.popups)
+
+    async def test_messages_about_library_changes(self):
+        backend = await self.log_in()
+        await backend.get_owned_games()
+        self.steam.packages[13] = (1234, 1, [130])
+        self.steam.apps[130] = ("New Game", "game", None)
+        await self.steam.send_licenses(self.steam.connections[-1])
+        await eventually(lambda: 130 in self.steam.requested_apps and backend._games_cache.ready)
+        await backend._update_owned_games()
+        self.assertEqual(["Steam library updated: 1 game added, 3 in total."], self.popups)
+        await backend.get_owned_games()
+        del self.steam.packages[13]
+        await self.steam.send_licenses(self.steam.connections[-1])
+        await eventually(lambda: "13" not in backend._games_cache._licenses)
+        await backend.get_owned_games()
+        self.assertEqual("Steam library updated: 1 game removed, 2 in total.", self.popups[-1])
+        self.assertEqual(2, len(self.popups))
+
+    async def test_one_pair_of_messages_per_outage(self):
+        backend = await self.log_in()
+        servers = backend._websocket_client._websocket_list
+
+        async def offline(_cell_id):
+            raise NetworkError()
+            yield
+
+        for _ in range(2):
+            self.popups.clear()
+            self.steam.logons = 0
+            online, servers.get = servers.get, offline
+            self.steam.drop_connections()
+            await asyncio.sleep(0.3)
+            self.assertEqual(["Steam connection lost. Retrying about every 20 seconds."], self.popups)
+            servers.get = online
+            await eventually(lambda: len(self.popups) == 2)
+            self.assertEqual("Steam connection restored after 1 second.", self.popups[1])
+
+    async def test_brief_drop_is_silent(self):
+        await self.log_in()
+        self.steam.drop_connections()
+        await eventually(lambda: self.steam.logons == 2)
+        await asyncio.sleep(0.1)
+        self.assertEqual([], self.popups)
+
+    async def test_message_when_starting_offline(self):
+        await self.log_in()
+        await self.stop()
+        backend = self.start()
+        servers = backend._websocket_client._websocket_list
+
+        async def offline(_cell_id):
+            raise NetworkError()
+            yield
+
+        online, servers.get = servers.get, offline
+        with mock.patch.object(backend_steam_network, "AUTH_STEP_TIMEOUT", 0.2), self.assertRaises(BackendTimeout):
+            await backend.authenticate(self.credentials)
+        servers.get = online
+        await backend.authenticate(self.credentials)
+        self.assertEqual(["Can't reach Steam. Retrying about every 20 seconds.",
+                          "Connected to Steam after 1 second."], self.popups)
+
+    async def test_message_when_the_saved_login_ends(self):
+        refused = "Steam no longer accepts your saved login. Reconnect Steam in Galaxy's settings."
+        await self.log_in()
+        self.steam.logon_results = [EResult.AccessDenied]
+        self.steam.drop_connections()
+        await eventually(lambda: self.lost == 1)
+        self.assertEqual([refused], self.popups)
+
+        await self.stop()
+        self.popups.clear()
+        self.steam.logon_results = [EResult.AccessDenied]
+        self.assertIsInstance(await self.start().authenticate(self.credentials), NextStep)
+        self.assertEqual([refused], self.popups)
+
+    async def test_status_file(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}))
+        await self.log_in()
+        backend = await self.restart()
+        await backend.get_owned_games()
+        await self.import_achievements(backend, ["100", "110"])
+        self.steam.silent_games, self.steam.times[110] = {110}, (6000, 45)
+        with mock.patch.multiple(protobuf_client, ACHIEVEMENT_RESPONSE_TIMEOUT=0.05, ACHIEVEMENT_RETRY_DELAY=0.01):
+            await backend.prepare_achievements_context(["100", "110"])
+            await backend.get_unlocked_achievements("110", None)
+            backend.achievements_import_complete()
+        text = status_path().read_text(encoding="utf-8")
+        for line in ("Signed in to Steam.\n", "Saved login unlocked with Windows DPAPI\n",
+                     "Signed in to Steam with your saved login.\n", "Imported 2 of 2 items.\n",
+                     "Achievements up to date for 2 games\n", "Achievements up to date for 1 game. Steam didn't answer for 1,"):
+            self.assertRegex(text, r"\d\d:\d\d:\d\d " + re.escape(line))
+        self.assertNotIn(USER, text)
+        self.assertNotIn(str(STEAM_ID), text)
 
     async def test_other_account_does_not_get_saved_achievements(self):
         backend = await self.log_in()

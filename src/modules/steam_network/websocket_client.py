@@ -86,6 +86,8 @@ class WebSocketClient:
         user_info_cache: UserInfoCache,
         local_machine_cache: LocalMachineCache,
         auth_lost_callback: Callable[[], None] = lambda: None,
+        connection_lost_callback: Callable[[bool], None] = lambda steady: None,
+        connection_restored_callback: Callable[[], None] = lambda: None,
     ):
         self._ssl_context : ssl.SSLContext = ssl_context
         self._websocket: Optional[ClientConnection] = None
@@ -102,6 +104,8 @@ class WebSocketClient:
         self._times_cache : TimesCache = times_cache
 
         self._auth_lost_callback = auth_lost_callback
+        self._connection_lost_callback = connection_lost_callback #gets whether the waits between attempts stay the same
+        self._connection_restored_callback = connection_restored_callback
         self._auth_requests : asyncio.Queue = asyncio.Queue()
         self._auth_results : asyncio.Queue = asyncio.Queue()
         self._auth_request_ids = count(1)
@@ -137,6 +141,7 @@ class WebSocketClient:
         #this loop lets us recover from certain errors by restarting the tasks that handle logging in and receiving information from Steam.
         #we expect it to run once, close down normally, then break the while loop. But when we hit an error we can recover from, we need to start over. 
         while True:
+            offline = False
             try:
                 await self._ensure_connected()
 
@@ -191,6 +196,7 @@ class WebSocketClient:
                 )
                 #The computer is probably offline. Trying costs nothing then, so keep the wait short to be back soon.
                 self._failed_connections = 1
+                offline = True
             #lost authorization mid-run. We need to propegate this error to gog so it knows to notify the user and get them to log back in.
             except AuthenticationRequired:
                 logger.error("Authentication lost mid use. resetting the run and auth tasks so they are ready for the user to log in again.")
@@ -213,12 +219,12 @@ class WebSocketClient:
 
             await self._close_socket()
             await self._close_protocol_client()
-            await self._wait_before_reconnecting()
+            await self._wait_before_reconnecting(offline)
 
     def _was_connection_stable(self) -> bool:
         return self._connected_at is not None and asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
 
-    async def _wait_before_reconnecting(self):
+    async def _wait_before_reconnecting(self, offline: bool):
         #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
         if self._was_connection_stable():
             self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
@@ -229,6 +235,7 @@ class WebSocketClient:
             delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)
             delay *= random.uniform(0.8, 1.2)
             logger.info("Reconnecting in %d seconds", delay)
+            self._connection_lost_callback(offline)
             await sleep(delay)
         self._failed_connections += 1
 
@@ -266,6 +273,8 @@ class WebSocketClient:
         await self._close_protocol_client()
         self._logged_in = False
         self._unanswered_auth_request = None
+        while not self._auth_requests.empty():
+            self._auth_requests.get_nowait()
         self._failed_connections = 0
 
     async def wait_closed(self):
@@ -337,6 +346,8 @@ class WebSocketClient:
                     logger.info(f'Connected to Steam on CM {ws_address} on cell_id {self.used_server_cell_id}. Sending Hello')
                     await self._require_protocol_client().finish_handshake()
                     self._connected_at = asyncio.get_running_loop().time()
+                    if not self._logged_in: #otherwise the session has to be restored first
+                        self._connection_restored_callback()
                     return
                 except (TimeoutError, OSError, websockets.exceptions.InvalidURI, websockets.exceptions.InvalidHandshake):
                     self._websocket_list.add_server_to_ignored(ws_address, timeout_sec=BLACKLISTED_CM_EXPIRATION_SEC)
@@ -346,6 +357,7 @@ class WebSocketClient:
                 "Failed to connect to any server, reconnecting in %d seconds...",
                 RECONNECT_INTERVAL_SECONDS
             )
+            self._connection_lost_callback(True)
             await sleep(RECONNECT_INTERVAL_SECONDS)
 
     async def _all_auth_calls(self, auth_lost_future):
@@ -363,6 +375,8 @@ class WebSocketClient:
             #a request that was cut off by a lost connection is repeated on the new one, unless a newer one replaced it
             if self._unanswered_auth_request is None or not self._auth_requests.empty():
                 self._unanswered_auth_request = await self._auth_requests.get()
+            while not self._auth_requests.empty(): #nobody waits for the older ones anymore
+                self._unanswered_auth_request = self._auth_requests.get_nowait()
             response : Dict[str,Any] = self._unanswered_auth_request
             log_level = logging.DEBUG if response['mode'] == AuthCall.QR_POLL else logging.INFO #repeats every few seconds
             logger.log(log_level, "Handling login step %s", response['mode'])
@@ -492,6 +506,7 @@ class WebSocketClient:
             return
 
         logger.info("Steam session restored")
+        self._connection_restored_callback()
         self._failed_connections = 0
         protocol_client = self._require_protocol_client()
         if self._times_cache.import_in_progress:

@@ -10,7 +10,9 @@ from asyncio import Task
 
 from galaxy.api.jsonrpc import ApplicationError
 from galaxy.api.errors import (
+    AccessDenied,
     AuthenticationRequired,
+    InvalidCredentials,
     UnknownBackendResponse,
     UnknownError,
     BackendTimeout,
@@ -34,8 +36,10 @@ from galaxy.api.types import (
 from backend_interface import BackendInterface
 from client import CANONICAL_APP_ID_ALIASES, normalize_app_id
 from http_client import HttpClient
-from settings import Settings, save_settings
+from settings import Settings, save_import_demos
+from status import StatusReporter, found_text
 from persistent_cache_state import PersistentCacheState
+from steam_network import secure_credential_storage
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
 from steam_network.games_cache import GamesCache
@@ -58,13 +62,14 @@ from steam_network.w3_hack import (
 )
 
 from steam_network.utils import next_step_response_simple, next_step_response
-from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, QrLoginUri, TwoFactorMethod
+from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, QrLoginUri, SignedInUri, TwoFactorMethod
 
 logger = logging.getLogger(__name__)
 
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
 GAME_TIMES_TIMEOUT = 60
+SIGNED_IN_PAGE_TIMEOUT = 5 # how long the sign-in window waits to know the number of games
 UNINTERESTING_TYPES = ("tool", "music", "video") # only counted in the log
 AUTH_STEP_TIMEOUT = 60
 QR_LOGIN_TIMEOUT = 10 * 60
@@ -88,7 +93,12 @@ class SteamNetworkBackend(BackendInterface):
     def __init__(self, http_client: HttpClient, ssl_context: ssl.SSLContext,
                  persistent_storage_state: PersistentCacheState, persistent_cache: Dict[str, Any], update_user_presence: Callable[[str, UserPresence], None],
                  store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None],
-                 lost_authentication: Callable[[], None], settings: Settings = Settings()):
+                 lost_authentication: Callable[[], None], settings: Settings = Settings(),
+                 status: Optional[StatusReporter] = None):
+
+        self._settings : Settings = settings
+        self._status : StatusReporter = status if status is not None else StatusReporter()
+        self._achievement_counts : Optional[tuple[int, int]] = None # games, and those without an answer
 
         self._add_game : Callable[[Game], None] = add_game
         self._persistent_cache : Dict[str, Any] = persistent_cache
@@ -112,6 +122,10 @@ class SteamNetworkBackend(BackendInterface):
 
         self._friends_cache.updated_handler = user_presence_update_handler
 
+        def login_refused():
+            self._status.login_refused()
+            lost_authentication()
+
         local_machine_cache : LocalMachineCache = LocalMachineCache(self._persistent_cache, self._persistent_storage_state)
 
         steam_http_client = SteamHttpClient(http_client)
@@ -126,7 +140,9 @@ class SteamNetworkBackend(BackendInterface):
             self._authentication_cache,
             self._user_info_cache,
             local_machine_cache,
-            lost_authentication,
+            login_refused,
+            self._status.connection_lost,
+            self._status.connection_restored,
         )
         self._steam_run_task : Optional[Task[None]] = None
         self._qr_login_task : Optional[Task[None]] = None
@@ -172,6 +188,7 @@ class SteamNetworkBackend(BackendInterface):
             return
 
         self._save_games_cache()
+        self._status.games_added({normalize_app_id(game.appid) for game in new_games})
 
         for i, game in enumerate(new_games):
             self._add_game(
@@ -227,10 +244,36 @@ class SteamNetworkBackend(BackendInterface):
         import_demos = {"yes": True, "no": False}.get(choice, self._games_cache.import_demos)
         if import_demos != self._games_cache.import_demos:
             self._games_cache.import_demos = import_demos # applies now, even if it can't be saved
-            save_settings(Settings(import_demos=import_demos))
+            self._settings = self._settings._replace(import_demos=import_demos)
+            save_import_demos(self._settings)
 
     async def pass_login_credentials(self, step, credentials: Dict[str, str], cookies):
         end_uri = credentials["end_uri"]
+        if end_uri.endswith("/" + SignedInUri.END):
+            return self._authentication_from_cache()
+        result = await self._handle_login_step(end_uri, credentials)
+        if isinstance(result, Authentication):
+            self._status.signed_in(with_saved_login=False)
+            return await self._signed_in_page()
+        return result
+
+    async def _signed_in_page(self) -> NextStep:
+        """Sum up the sign-in. Galaxy only learns about it when the window moves on, which it does by itself."""
+        await self._games_cache.wait_ready(SIGNED_IN_PAGE_TIMEOUT)
+        library = "Your library is still loading."
+        if self._games_cache.ready:
+            try:
+                games = self._collect_owned_games()
+                library = found_text(len(games), self._count_skipped_apps(games))
+                self._status.summary_shown()
+            except (KeyError, ValueError):
+                logger.exception("Cannot count the games") # not worth failing the sign-in
+        saved = ""
+        if secure_credential_storage.is_supported():
+            saved = "Your login is saved on this PC, encrypted by Windows (DPAPI)."
+        return next_step_response(SignedInUri.start(library, saved), SignedInUri.REGEX)
+
+    async def _handle_login_step(self, end_uri: str, credentials: Dict[str, str]) -> Union[NextStep, Authentication]:
         self._apply_import_demos(end_uri)
 
         if self._steam_run_task is None or self._steam_run_task.done():
@@ -454,14 +497,22 @@ class SteamNetworkBackend(BackendInterface):
         self._user_info_cache.from_dict(stored_credentials)
 
         if (self._user_info_cache.is_initialized()):
-            result = await self._request_auth(AuthCall.TOKEN)
+            self._status.login_unlocked()
+            try:
+                result = await self._request_auth(AuthCall.TOKEN)
+            except (AccessDenied, InvalidCredentials):
+                self._status.login_refused()
+                raise
             if (result != UserActionRequired.NoActionRequired):
+                self._status.login_refused()
                 logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
                 self._user_info_cache.Clear()
                 return self._login_page()
             else:
+                self._status.signed_in(with_saved_login=True)
                 return self._authentication_from_cache()
         else:
+            self._status.login_unreadable()
             logger.warning("User Info Cache not initialized properly. Falling back to normal login.")
             return self._login_page()
 
@@ -483,6 +534,21 @@ class SteamNetworkBackend(BackendInterface):
             logger.warning("Steam did not send all details in time, importing the games known so far")
         self._games_cache.add_game_lever = True
 
+        try:
+            owned_games = self._collect_owned_games()
+        except (KeyError, ValueError):
+            logger.exception("Cannot parse backend response")
+            raise UnknownBackendResponse()
+        finally:
+            self._owned_games_parsed = True
+
+        self._save_games_cache()
+        self._log_skipped_apps(owned_games)
+        self._status.library_imported({game.game_id for game in owned_games}, self._count_skipped_apps(owned_games))
+
+        return owned_games
+
+    def _collect_owned_games(self) -> List[Game]:
         owned_games = []
         seen_app_ids = set()
         owned_witcher_3_dlcs = set()
@@ -499,51 +565,46 @@ class SteamNetworkBackend(BackendInterface):
                 LicenseInfo(LicenseType.SinglePurchase, None),
             )
 
-        try:
-            for app in self._games_cache.get_owned_games():
-                normalized_app_id = normalize_app_id(app.appid)
-                if normalized_app_id in seen_app_ids:
-                    continue
-                seen_app_ids.add(normalized_app_id)
-                owned_games.append(
-                    Game(
-                        normalized_app_id,
-                        get_display_title(normalized_app_id, app.title),
-                        list(dlcs_by_parent.get(normalized_app_id, {}).values()),
-                        LicenseInfo(LicenseType.SinglePurchase, None),
-                    )
+        for app in self._games_cache.get_owned_games():
+            normalized_app_id = normalize_app_id(app.appid)
+            if normalized_app_id in seen_app_ids:
+                continue
+            seen_app_ids.add(normalized_app_id)
+            owned_games.append(
+                Game(
+                    normalized_app_id,
+                    get_display_title(normalized_app_id, app.title),
+                    list(dlcs_by_parent.get(normalized_app_id, {}).values()),
+                    LicenseInfo(LicenseType.SinglePurchase, None),
                 )
-                if normalized_app_id in WITCHER_3_DLCS_APP_IDS:
-                    owned_witcher_3_dlcs.add(normalized_app_id)
+            )
+            if normalized_app_id in WITCHER_3_DLCS_APP_IDS:
+                owned_witcher_3_dlcs.add(normalized_app_id)
 
-            if does_witcher_3_dlcs_set_resolve_to_GOTY(owned_witcher_3_dlcs):
-                owned_games.append(
-                    Game(
-                        WITCHER_3_GOTY_APP_ID,
-                        WITCHER_3_GOTY_TITLE,
-                        [],
-                        LicenseInfo(LicenseType.SinglePurchase, None),
-                    )
+        if does_witcher_3_dlcs_set_resolve_to_GOTY(owned_witcher_3_dlcs):
+            owned_games.append(
+                Game(
+                    WITCHER_3_GOTY_APP_ID,
+                    WITCHER_3_GOTY_TITLE,
+                    [],
+                    LicenseInfo(LicenseType.SinglePurchase, None),
                 )
-
-        except (KeyError, ValueError):
-            logger.exception("Cannot parse backend response")
-            raise UnknownBackendResponse()
-
-        finally:
-            self._owned_games_parsed = True
-
-        self._save_games_cache()
-        self._log_skipped_apps(owned_games)
+            )
 
         return owned_games
 
-    def _log_skipped_apps(self, owned_games: List[Game]):
-        """Account for the difference between Steam's own list and what Galaxy shows."""
+    def _get_skipped_apps(self, owned_games: List[Game]) -> Dict[str, List[str]]:
         imported = {game.game_id for game in owned_games}
         imported.update(dlc.dlc_id for game in owned_games for dlc in game.dlcs)
         imported.update(alias for alias, app_id in CANONICAL_APP_ID_ALIASES.items() if app_id in imported)
-        skipped = self._games_cache.get_skipped_apps(imported)
+        return self._games_cache.get_skipped_apps(imported)
+
+    def _count_skipped_apps(self, owned_games: List[Game]) -> Dict[str, int]:
+        return {type_: len(app_ids) for type_, app_ids in self._get_skipped_apps(owned_games).items()}
+
+    def _log_skipped_apps(self, owned_games: List[Game]):
+        """Account for the difference between Steam's own list and what Galaxy shows."""
+        skipped = self._get_skipped_apps(owned_games)
         logger.info(
             "Imported %d games and skipped %s", len(owned_games),
             ", ".join(f"{len(app_ids)} {type_}" for type_, app_ids in skipped.items()) or "nothing")
@@ -585,6 +646,7 @@ class SteamNetworkBackend(BackendInterface):
 
     async def prepare_achievements_context(self, game_ids: List[str]) -> Any:
         """Request the achievements that may have changed. The answers are awaited per game."""
+        self._achievement_counts = None
         if self._user_info_cache.steam_id is None:
             raise AuthenticationRequired()
 
@@ -611,10 +673,14 @@ class SteamNetworkBackend(BackendInterface):
 
         logger.info("Achievements: %d of %d game(s) may have changed", len(games), len(game_ids))
         await self._websocket_client.refresh_game_stats(games)
+        self._achievement_counts = (len(game_ids), 0)
 
     async def get_unlocked_achievements(self, game_id: str, context: Any) -> List[Achievement]:
         app_id = normalize_app_id(game_id)
         answered = await self._stats_cache.wait_for(app_id)
+        if not answered and self._achievement_counts is not None:
+            games, unanswered = self._achievement_counts
+            self._achievement_counts = (games, unanswered + 1)
         stored = self._stats_cache.get(app_id)
         if stored is None:
             if not answered:
@@ -638,6 +704,9 @@ class SteamNetworkBackend(BackendInterface):
         return achievements
 
     def achievements_import_complete(self):
+        if self._achievement_counts is not None:
+            self._status.achievements_imported(*self._achievement_counts)
+            self._achievement_counts = None
         if self._stats_cache.modified and self._achievements_owner is not None:
             self._persistent_cache["achievements"] = self._stats_cache.dump(self._achievements_owner)
             self._persistent_storage_state.modified = True

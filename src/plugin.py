@@ -46,6 +46,8 @@ from backend_interface import BackendInterface
 from backend_steam_network import SteamNetworkBackend
 from http_client import HttpClient
 from settings import load_settings
+from status import StatusReporter
+from windows_notification import WindowsNotifier
 from client import (
     local_games_list,
     get_state_changes,
@@ -86,6 +88,8 @@ class SteamPlugin(Plugin):
         self._persistent_storage_state = PersistentCacheState()
         self._pushing_cache_task = asyncio.create_task(asyncio.sleep(0))
 
+        self._notifier = WindowsNotifier()
+
         # Backend client.
         self.__backend: Optional[BackendInterface] = None
         self.__backend_mode : Type[BackendInterface] = SteamNetworkBackend
@@ -113,8 +117,11 @@ class SteamPlugin(Plugin):
         ssl_context=self._ssl_context
         update_user_presence=self.update_user_presence
         add_game=self.add_game
+        settings = load_settings()
+        status = StatusReporter(self._notifier.show if settings.notifications else None)
+        status.started(__version__)
 
-        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication, load_settings())
+        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication, settings, status)
 
     async def pass_login_credentials(self, step, credentials, cookies):
         result = await self._backend.pass_login_credentials(step, credentials, cookies)
@@ -147,6 +154,7 @@ class SteamPlugin(Plugin):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.get_running_loop().run_in_executor(None, self._notifier.close)
         if self._persistent_storage_state.modified:
             self.push_cache()
 
