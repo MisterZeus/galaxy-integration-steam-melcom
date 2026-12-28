@@ -182,7 +182,8 @@ class WebSocketClient:
                 logger.warning(f"WebSocket is trying to connect... {repr(error)}")
             except (BackendNotAvailable, BackendTimeout, BackendError) as error:
                 logger.warning(f"{repr(error)}. Trying with different CM...")
-                if self._current_ws_address is not None:
+                #Steam also drops every connection that isn't logged in after a minute. The server is fine then.
+                if self._current_ws_address is not None and not self._was_connection_stable():
                     self._websocket_list.add_server_to_ignored(self._current_ws_address, timeout_sec=BLACKLISTED_CM_EXPIRATION_SEC)
             except NetworkError as error:
                 logger.error(
@@ -213,9 +214,12 @@ class WebSocketClient:
             await self._close_protocol_client()
             await self._wait_before_reconnecting()
 
+    def _was_connection_stable(self) -> bool:
+        return asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
+
     async def _wait_before_reconnecting(self):
         #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
-        if asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS:
+        if self._was_connection_stable():
             self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
         if self._failed_connections:
             delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)

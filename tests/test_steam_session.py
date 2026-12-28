@@ -141,6 +141,17 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         self.steam.qr_answers = ["approved"]
         await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
 
+    async def test_waiting_at_the_sign_in_page_does_not_use_up_servers(self):
+        with mock.patch.object(websocket_client, "STABLE_CONNECTION_SECONDS", 0):
+            backend, _ = await self.start_qr_login()
+            await eventually(lambda: backend._qr_login_page._status["state"] == "waiting")
+            for connections in range(2, 8):
+                await self.steam.refuse_idle_connection()
+                await eventually(lambda: len(self.steam.connections) == connections)
+            self.assertEqual({}, backend._websocket_client._websocket_list._servers_blacklist)
+            self.steam.qr_answers = ["approved"]
+            await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+
     async def test_password_instead_of_qr_code(self):
         backend, _ = await self.start_qr_login()
         page = backend._qr_login_page
