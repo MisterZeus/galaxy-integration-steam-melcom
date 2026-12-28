@@ -23,6 +23,7 @@ The steps below are for Windows. Dependencies are bundled; no separate Python in
 * Launches, installs, and uninstalls games through Steam
 * Lets you sign in with a QR code and the Steam app instead of a password
 * Logs in again by itself after a lost connection
+* Tells you what it is doing through Windows notifications and a plain status file
 * Protects your saved Steam login with Windows' own encryption
 
 > [!NOTE]
@@ -87,6 +88,19 @@ To change this later without signing in again:
 3. Start Galaxy.
 
 Tools, soundtracks and videos are never imported, so Steam's total for your library can be higher than Galaxy's. The plugin log shows how many items of each type were skipped.
+
+### Notifications and Status File
+
+Galaxy doesn't let plugins show messages in its main window, so this plugin uses Windows notifications. They tell you when:
+
+* you are signed in and your library is imported, each time Galaxy starts
+* games were added or removed
+* the connection to Steam is lost and restored (interruptions that end at once are not mentioned)
+* you have to sign in to Steam again
+
+To switch them off, change `notifications = yes` to `notifications = no` in `settings.ini` (see above) and restart Galaxy. Windows' own Do Not Disturb applies too.
+
+`status.txt` in the same folder lists all messages with their times, also when notifications are off.
 
 ## ⚠️ Known Limitations
 
