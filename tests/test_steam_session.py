@@ -1,0 +1,277 @@
+import asyncio
+import time
+import unittest
+from unittest import mock
+from urllib.parse import urlencode
+
+from tests.fake_steam import FakeSteam, GUARD_CODE, PASSWORD, STEAM_ID, USER
+
+from galaxy.api.consts import PresenceState
+from galaxy.api.errors import BackendTimeout
+from galaxy.api.types import Authentication, NextStep
+
+import backend_steam_network
+from backend_steam_network import SteamNetworkBackend
+from persistent_cache_state import PersistentCacheState
+from steam_network import secure_credential_storage, websocket_client
+from steam_network.protocol import protobuf_client
+from steam_network.protocol.consts import EResult
+
+
+async def eventually(condition, timeout=5):
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.steam = await self.enterAsyncContext(FakeSteam())
+        self.cache, self.credentials, self.added_games, self.lost = {}, None, [], 0
+        self.backends = []
+        # DPAPI has its own test, which needs Windows
+        self.enterContext(mock.patch.object(secure_credential_storage, "_dpapi", lambda _, data: data[::-1]))
+        self.enterContext(mock.patch.object(websocket_client, "RECONNECT_INTERVAL_SECONDS", 0.05))
+        self.addAsyncCleanup(self.stop)
+
+    async def stop(self):
+        while self.backends:
+            await self.backends.pop().shutdown()
+
+    def start(self):
+        def store(credentials):
+            self.credentials = credentials
+
+        def lost():
+            self.lost += 1
+
+        http_client = mock.Mock()
+        backend = SteamNetworkBackend(
+            http_client, None, PersistentCacheState(), self.cache,
+            mock.Mock(), store, self.added_games.append, lost)
+
+        async def servers(_cell_id):
+            yield self.steam.address
+
+        backend._websocket_client._websocket_list.get = servers
+        self.backends.append(backend)
+        return backend
+
+    async def log_in(self):
+        """The full sign-in with a password and a Steam Guard code."""
+        backend = self.start()
+        self.assertIsInstance(await backend.authenticate(), NextStep)
+        step = await backend.pass_login_credentials("", {
+            "end_uri": "x/login_finished?" + urlencode({"username": USER, "password": PASSWORD})}, [])
+        self.assertIn("steamauthenticator", step.auth_params["start_uri"])
+        result = await backend.pass_login_credentials("", {
+            "end_uri": "x/two_factor_mobile_finished?" + urlencode({"code": GUARD_CODE})}, [])
+        self.assertEqual(result, Authentication(str(STEAM_ID), USER))
+        backend.tick()
+        return backend
+
+    async def restart(self):
+        await self.stop()
+        self.steam.forget_requests()
+        backend = self.start()
+        self.assertEqual(await backend.authenticate(self.credentials), Authentication(str(STEAM_ID), USER))
+        return backend
+
+    async def import_achievements(self, backend, game_ids):
+        await backend.prepare_achievements_context(game_ids)
+        result = {game_id: await backend.get_unlocked_achievements(game_id, None) for game_id in game_ids}
+        backend.achievements_import_complete()
+        return result
+
+    async def test_imports_library(self):
+        backend = await self.log_in()
+        games = {game.game_id: game for game in await backend.get_owned_games()}
+        self.assertEqual({"100": "Half-Life", "110": "Portal"}, {i: g.game_title for i, g in games.items()})
+        self.assertEqual(["101"], [dlc.dlc_id for dlc in games["100"].dlcs])
+        self.assertTrue((await backend.get_subscriptions())[0].owned)
+        shared = [game async for batch in backend.get_subscription_games("", None) for game in batch]
+        self.assertEqual(["120"], [game.game_id for game in shared])
+
+        await backend.prepare_game_times_context(["100"])
+        game_time = await backend.get_game_time("100", None)
+        self.assertEqual((60, 5000), (game_time.time_played, game_time.last_played_time))
+
+        settings = await backend.prepare_game_library_settings_context(["100", "110"])
+        first = await backend.get_game_library_settings("100", settings)
+        second = await backend.get_game_library_settings("110", settings)
+        self.assertEqual((["Favourites"], False, [], True), (first.tags, first.hidden, second.tags, second.hidden))
+
+    async def test_restart_uses_saved_login_and_library(self):
+        await (await self.log_in()).get_owned_games()
+        backend = await self.restart()
+        self.assertEqual(2, len(await backend.get_owned_games()))
+        await asyncio.sleep(0.1)
+        self.assertEqual(([], []), (self.steam.requested_packages, self.steam.requested_apps))
+
+    async def test_purchase_requests_only_the_new_package(self):
+        backend = await self.log_in()
+        await backend.get_owned_games()
+        self.steam.forget_requests()
+        self.steam.packages[13] = (1234, 1, [130])
+        self.steam.apps[130] = ("New Game", "game", None)
+        await self.steam.send_licenses(self.steam.connections[-1])
+        await eventually(lambda: 130 in self.steam.requested_apps and backend._games_cache.ready)
+        self.assertEqual(([13], [130]), (self.steam.requested_packages, self.steam.requested_apps))
+        await backend._update_owned_games()
+        self.assertEqual(["130"], [game.game_id for game in self.added_games])
+
+    async def test_changed_and_removed_packages(self):
+        backend = await self.log_in()
+        await backend.get_owned_games()
+        self.steam.packages[10] = (1234, 2, [100])
+        del self.steam.packages[11]
+        backend = await self.restart()
+        games = await backend.get_owned_games()
+        self.assertEqual([10], self.steam.requested_packages)
+        self.assertEqual([("100", [])], [(game.game_id, game.dlcs) for game in games])
+
+    async def test_borrowed_game_is_not_added_as_owned(self):
+        backend = await self.log_in()
+        await backend.get_owned_games()
+        self.steam.packages[14] = (999, 1, [140])
+        self.steam.apps[140] = ("Friend's Game", "game", None)
+        await self.steam.send_licenses(self.steam.connections[-1])
+        await eventually(lambda: 140 in self.steam.requested_apps and backend._games_cache.ready)
+        await backend._update_owned_games()
+        self.assertEqual([], self.added_games)
+
+    async def test_items_steam_will_not_describe_do_not_block(self):
+        self.steam.unknown_apps, self.steam.unknown_packages = {110}, {12}
+        backend = await self.log_in()
+        started = time.monotonic()
+        self.assertEqual(["100"], [game.game_id for game in await backend.get_owned_games()])
+        self.assertLess(time.monotonic() - started, 5)
+
+    async def test_achievements(self):
+        backend = await self.log_in()
+        achievements = await self.import_achievements(backend, ["100", "110"])
+        self.assertEqual([("ACH_START", "Good Morning", 4900)], [
+            (a.achievement_id, a.achievement_name, a.unlock_time) for a in achievements["100"]])
+        self.assertEqual([], achievements["110"])
+
+    async def test_only_played_games_are_requested_again(self):
+        achievements = await self.import_achievements(await self.log_in(), ["100", "110"])
+        backend = await self.restart()
+        self.steam.times[110] = (6000, 45)
+        self.steam.achievements[110] = [(1, "CAKE", "Cake", 5900)]
+        again = await self.import_achievements(backend, ["100", "110"])
+        self.assertEqual([110], self.steam.requested_achievements)
+        self.assertEqual(achievements["100"], again["100"])
+        self.assertEqual("CAKE", again["110"][0].achievement_id)
+
+    async def test_achievements_arrive_while_another_game_is_stuck(self):
+        self.steam.silent_games = {110}
+        backend = await self.log_in()
+        await backend.prepare_achievements_context(["100", "110"])
+        stuck = asyncio.create_task(backend.get_unlocked_achievements("110", None))
+        async with asyncio.timeout(2):
+            self.assertEqual(1, len(await backend.get_unlocked_achievements("100", None)))
+        self.assertFalse(stuck.done())
+        stuck.cancel()
+
+    async def test_unanswered_game_is_retried_and_then_fails(self):
+        self.steam.silent_games = {110}
+        backend = await self.log_in()
+        with mock.patch.multiple(protobuf_client, ACHIEVEMENT_RESPONSE_TIMEOUT=0.05, ACHIEVEMENT_RETRY_DELAY=0.01):
+            await backend.prepare_achievements_context(["110"])
+            with self.assertRaises(BackendTimeout):
+                await backend.get_unlocked_achievements("110", None)
+        self.assertEqual([110] * 3, self.steam.requested_achievements)
+
+    async def test_many_achievements_with_few_slots(self):
+        backend = await self.log_in()
+        game_ids = [str(i) for i in range(1000, 1200)]
+        async with asyncio.timeout(20):
+            await self.import_achievements(backend, game_ids)
+        self.assertEqual(sorted(map(int, game_ids)), sorted(self.steam.requested_achievements))
+
+    async def test_requests_do_not_wait_for_other_traffic(self):
+        backend = await self.log_in()
+        await backend.get_owned_games()
+        await asyncio.sleep(0.2)
+        started = time.monotonic()
+        await backend.prepare_game_times_context([])
+        self.assertLess(time.monotonic() - started, 1)
+
+    async def test_logs_in_again_after_dropped_connection(self):
+        backend = await self.log_in()
+        for expected_logons in (2, 3):
+            self.steam.drop_connections()
+            await eventually(lambda: self.steam.logons == expected_logons)
+            await backend.prepare_game_times_context([])
+            self.assertEqual(60, (await backend.get_game_time("100", None)).time_played)
+        self.assertEqual(0, self.lost)
+
+    async def test_import_survives_dropped_connection(self):
+        self.steam.silent_games = {100}
+        backend = await self.log_in()
+        await backend.prepare_achievements_context(["100"])
+        await eventually(lambda: self.steam.requested_achievements == [100])
+        self.steam.silent_games = set()
+        self.steam.drop_connections()
+        async with asyncio.timeout(5):
+            self.assertEqual(1, len(await backend.get_unlocked_achievements("100", None)))
+
+    async def test_reconnects_when_steam_is_briefly_unavailable(self):
+        backend = await self.log_in()
+        self.steam.logon_results = [
+            EResult.ServiceUnavailable, EResult.RateLimitExceeded, EResult.TryAnotherCM, EResult.ConnectFailed]
+        self.steam.drop_connections()
+        await eventually(lambda: self.steam.logons == 6)
+        await backend.prepare_game_times_context([])
+        self.assertEqual(0, self.lost)
+
+    async def test_first_login_is_repeated_on_another_server(self):
+        await self.log_in()
+        await self.stop()
+        self.steam.logon_results = [EResult.TryAnotherCM]
+        await self.restart()
+
+    async def test_revoked_login_is_reported_and_can_be_repeated(self):
+        backend = await self.log_in()
+        self.steam.logon_results = [EResult.AccessDenied]
+        self.steam.drop_connections()
+        await eventually(lambda: self.lost == 1)
+        self.assertEqual(Authentication(str(STEAM_ID), USER), await backend.authenticate(self.credentials))
+        await backend.prepare_game_times_context([])
+
+    async def test_authenticating_twice_replaces_the_session(self):
+        backend = await self.log_in()
+        self.assertEqual(Authentication(str(STEAM_ID), USER), await backend.authenticate(self.credentials))
+        await backend.prepare_game_times_context([])
+        self.assertEqual(2, self.steam.logons)
+
+    async def test_unreadable_saved_login_asks_to_sign_in(self):
+        backend = self.start()
+        self.assertIsInstance(await backend.authenticate({"_format_version": "v3_encrypted", "steam_id": "x"}), NextStep)
+
+    async def test_friends_and_presence(self):
+        backend = await self.log_in()
+        friend_id = STEAM_ID + 1
+        await self.steam.send_friends(self.steam.connections[-1], friend_id, "Alyx", "A")
+        async with asyncio.timeout(5):
+            friend, = await backend.get_friends()
+        self.assertEqual((str(friend_id), "Alyx (A)"), (friend.user_id, friend.user_name))
+        context = await backend.prepare_user_presence_context([str(friend_id)])
+        presence = await backend.get_user_presence(str(friend_id), context)
+        self.assertEqual(PresenceState.Online, presence.presence_state)
+
+    async def test_shutdown_before_login(self):
+        await self.start().shutdown()
+        self.backends.clear()
+
+    async def test_other_account_does_not_get_saved_achievements(self):
+        backend = await self.log_in()
+        await self.import_achievements(backend, ["100"])
+        saved = self.cache["achievements"]
+        backend._stats_cache.loads(saved, "another account")
+        self.assertIsNone(backend._stats_cache.get("100"))
+
+
+if __name__ == "__main__":
+    unittest.main()
