@@ -15,8 +15,7 @@ import subprocess
 import ssl
 import webbrowser
 import time
-from functools import partial
-from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Callable, Type
+from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Type
 
 import traceback
 import certifi
@@ -64,10 +63,6 @@ logger = logging.getLogger(__name__)
 Timestamp = NewType("Timestamp", float)
 
 COOLDOWN_TIME = 5
-AUTH_SETUP_ON_VERSION__CACHE_KEY = "auth_setup_on_version"
-
-def is_windows():
-    return platform.system().lower() == "windows"
 
 class SteamPlugin(Plugin):
     def __init__(self, reader, writer, token):
@@ -106,32 +101,17 @@ class SteamPlugin(Plugin):
         return self.__backend
 
     def handshake_complete(self):
-        self.__backend = self._load_steam_network_backend()
-        logger.info("Handshake complete")
-
-    def _load_steam_network_backend(self):
-        http_client : HttpClient = self._http_client
-        persistent_storage_state=self._persistent_storage_state
-        persistent_cache=self.persistent_cache
-        store_credentials=self.store_credentials
-        ssl_context=self._ssl_context
-        update_user_presence=self.update_user_presence
-        add_game=self.add_game
         settings = load_settings()
         status = StatusReporter(self._notifier.show if settings.notifications else None)
         status.started(__version__)
-
-        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game, self.lost_authentication, settings, status)
+        self.__backend = SteamNetworkBackend(
+            self._http_client, self._ssl_context, self._persistent_storage_state, self.persistent_cache,
+            self.update_user_presence, self.store_credentials, self.add_game, self.lost_authentication,
+            settings, status)
+        logger.info("Handshake complete")
 
     async def pass_login_credentials(self, step, credentials, cookies):
-        result = await self._backend.pass_login_credentials(step, credentials, cookies)
-        self.__store_current_version_in_cache(key=AUTH_SETUP_ON_VERSION__CACHE_KEY)
-        return result
-
-    def __store_current_version_in_cache(self, key: str):
-        if self.persistent_cache.get(key) != __version__:
-            self.persistent_cache[key] = __version__
-            self.push_cache()
+        return await self._backend.pass_login_credentials(step, credentials, cookies)
 
     async def authenticate(self, stored_credentials=None):
         try:
@@ -293,7 +273,7 @@ class SteamPlugin(Plugin):
         if time.time() < self._last_launch + launch_debounce_time:
             logging.info("Ignoring shutdown request due to recent launch")
             return
-        if is_windows():
+        if platform.system().lower() == "windows":
             exe = get_client_executable()
             if exe is None or not os.path.exists(exe) or not exe.endswith(".exe"):
                 return

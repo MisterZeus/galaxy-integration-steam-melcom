@@ -7,11 +7,8 @@ cannot read the login. Programs run by the same Windows user still can.
 """
 import base64
 import json
-import logging
 import sys
 from typing import Dict
-
-logger = logging.getLogger(__name__)
 
 FORMAT_VERSION_DPAPI = "dpapi_v1"
 KEY_FORMAT_VERSION = "_format_version"

@@ -72,14 +72,13 @@ from .messages.steammessages_clientserver_appinfo_pb2 import (
 from .messages.service_cloudconfigstore_pb2 import (
     CCloudConfigStore_Download_Request,
     CCloudConfigStore_Download_Response,
-    CCloudConfigStore_NamespaceVersion,
 )
 from .messages.steammessages_webui_friends_pb2 import (
     CCommunity_GetAppRichPresenceLocalization_Request,
     CCommunity_GetAppRichPresenceLocalization_Response,
 )
 
-from .steam_types import SteamId, ProtoUserInfo
+from .steam_types import ProtoUserInfo
 from ..appinfo import AppInfo, parse_app_info
 
 logger = logging.getLogger(__name__)
@@ -142,8 +141,8 @@ class ProtobufClient:
         self.game_achievements_handler:     Optional[Callable[[str, Any], Any]] = None
         self.user_achievements_handler:     Optional[Callable[[str, Any], Any]] = None
         self.confirmed_steam_id:            Optional[int] = None #this should only be set when the steam id is confirmed. this occurs when we actually complete the login. before then, it will cause errors.
-        self.times_handler:                 Optional[Callable[[int, int, int], Awaitable[None]]] = None
-        self.times_import_finished_handler: Optional[Callable[[bool], Awaitable[None]]] = None
+        self.times_handler:                 Optional[Callable[[str, int, int], None]] = None
+        self.times_import_finished_handler: Optional[Callable[[bool], None]] = None
         self.achievement_timeout_handler:   Optional[Callable[[str], Any]] = None
         self._session_id:                   Optional[int] = None
         self._job_id_iterator:              Iterator[int] = count(1) #this is actually clever. A lazy iterator that increments every time you call next.
@@ -180,7 +179,11 @@ class ProtobufClient:
         self._jobs.clear()
         self.collections['event'].set() #nothing more will arrive
         if send_log_off:
-            await self.send_log_off_message()
+            logger.info("Sending log off message")
+            try:
+                await self._send(EMsg.ClientLogOff, CMsgClientLogOff())
+            except Exception as e:
+                logger.error(f"Unable to send logoff message {repr(e)}")
 
     async def wait_closed(self):
         if self._closing_tasks:
@@ -238,9 +241,16 @@ class ProtobufClient:
                 if job['job_name'] == "import_game_stats":
                     await self._import_game_stats(job['game_id'], job.get('request_types'), job.get('attempt', 1))
                 elif job['job_name'] == "import_collections":
-                    await self._import_collections()
+                    message = CCloudConfigStore_Download_Request()
+                    message.versions.add().enamespace = 1
+                    await self._send(EMsg.ServiceMethodCallFromClient, message, next(self._job_id_iterator),
+                                     target_job_name=CLOUD_CONFIG_DOWNLOAD)
                 elif job['job_name'] == "import_game_times":
-                    await self._import_game_time()
+                    logger.info("Importing game times")
+                    message = CPlayer_GetLastPlayedTimes_Request()
+                    message.min_last_played = 0
+                    await self._send(EMsg.ServiceMethodCallFromClient, message, next(self._job_id_iterator),
+                                     target_job_name=GET_LAST_PLAYED_TIMES)
                 else:
                     logger.warning(f'Unknown job {job}')
             except ConnectionClosed:
@@ -279,20 +289,6 @@ class ProtobufClient:
         message.account_name = account_name
         await self._send_service_method_with_name(message, GET_RSA_KEY) #parsed from SteamKit's gobbledygook
 
-    #process the received the rsa key response. Because we will need all the information about this process, we send the entire message up the chain.
-    async def _process_rsa(self, result, body):
-        """ Receive the response to the RSA request sent in get_rsa_public_key
-        
-        parses the message and retrieves the data from it, then sends this along to the handler so it can further process it.
-        """
-        message = CAuthentication_GetPasswordRSAPublicKey_Response()
-        message.ParseFromString(body)
-        logger.info("Received RSA KEY")
-        if (self.rsa_handler is not None):
-            await self.rsa_handler(result, int(message.publickey_mod, 16), int(message.publickey_exp, 16), message.timestamp)
-        else:
-            logger.warning("NO RSA HANDLER SET!")
-
     async def log_on_password(self, account_name, enciphered_password: bytes, timestamp: int, os_value):
         """Send a request to begin authentication using a user name and enciphered password. 
 
@@ -320,32 +316,6 @@ class ProtobufClient:
 
         await self._send_service_method_with_name(message, LOGIN_CREDENTIALS)
 
-    async def _process_login(self, result, body):
-        message = CAuthentication_BeginAuthSessionViaCredentials_Response()
-        message.ParseFromString(body)
-        logger.info("Processing Login Response!")
-        """
-        client_id : int #the id assigned to us.
-        steamid : int #the id of the user that signed in
-        request_id : bytes #unique request id. needed for the polling function.
-        interval : float #interval to poll on.
-        allowed_confirmations : List[CAuthentication_AllowedConfirmation] #possible ways to authenticate for 2FA if needed.
-        #    Note: Possible values:
-        #       k_EAuthSessionGuardType_Unknown, k_EAuthSessionGuardType_None, k_EAuthSessionGuardType_EmailCode = 2, k_EAuthSessionGuardType_DeviceCode = 3,
-        #       k_EAuthSessionGuardType_DeviceConfirmation = 4, k_EAuthSessionGuardType_EmailConfirmation = 5, k_EAuthSessionGuardType_MachineToken = 6,
-        #   For the sake of copypasta, we're only supporting EmailCode, DeviceCode, and None. Unknown is expected, somewhat, but it's an error.
-        weak_token : string #ignored
-        agreement_session_url: string #ignored?
-        extended_error_message : string #used for errors.
-        """
-        ##TODO: IF WE GET ERRORS UNSET THIS.
-        #if (self.steam_id is None and message.steamid is not None):
-        #    self.steam_id = message.steamidd
-        if (self.login_handler is not None):
-            await self.login_handler(result, message)
-        else:
-            logger.warning("NO LOGIN HANDLER SET!")
-
     async def log_on_qr(self, os_value: int):
         """Ask for a QR code that signs this device in once the user scans and approves it in the Steam app."""
         friendly_name: str = sock.gethostname() + " (GOG Galaxy)"
@@ -360,12 +330,6 @@ class ProtobufClient:
 
         await self._send_service_method_with_name(message, LOGIN_QR)
 
-    async def _process_qr_login(self, result, body):
-        message = CAuthentication_BeginAuthSessionViaQR_Response()
-        message.ParseFromString(body)
-        if self.qr_login_handler is not None:
-            await self.qr_login_handler(result, message)
-
     async def update_steamguard_data(self, client_id: int, steam_id:int, code:str, code_type:EAuthSessionGuardType):
         message = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request()
 
@@ -376,17 +340,6 @@ class ProtobufClient:
 
         await self._send_service_method_with_name(message, UPDATE_TWO_FACTOR)
 
-    async def _process_steamguard_update(self, result, body):
-        message = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Response()
-        message.ParseFromString(body)
-        logger.info("Processing Two Factor Response!")
-        #this gives us a confirm url, but as of this writing we can ignore it. so, just the result is necessary.
-
-        if (self.two_factor_update_handler is not None):
-            await self.two_factor_update_handler(result, message.agreement_session_url)
-        else:
-            logger.warning("NO TWO-FACTOR HANDLER SET!")
-
     async def poll_auth_status(self, client_id:int, request_id:bytes):
         message = CAuthentication_PollAuthSessionStatus_Request()
         message.client_id = client_id
@@ -394,27 +347,14 @@ class ProtobufClient:
 
         await self._send_service_method_with_name(message, CHECK_AUTHENTICATION_STATUS)
 
-    async def _process_auth_poll_status(self, result, body):
-        message = CAuthentication_PollAuthSessionStatus_Response()
-        message.ParseFromString(body)
-
-        if (self.poll_status_handler is not None):
-            await self.poll_status_handler(result, message)
-        else:
-            logger.warning("NO POLL STATUS HANDLER SET!")
-
-    #old auth flow. Still necessary for remaining logged in and confirming after doing the new auth flow. 
-    async def _get_obfuscated_private_ip(self) -> int:
-        try:
-            ip = int(ipaddress.IPv4Address(self._socket.local_address[0]))
-        except ValueError:
-            ip = 0 #connected through IPv6
-        obfuscated_ip = ip ^ self._IP_OBFUSCATION_MASK
-        logger.debug(f"Local obfuscated IP: {obfuscated_ip}")
-        return obfuscated_ip
-
+    #old auth flow. Still necessary for remaining logged in and confirming after doing the new auth flow.
     async def send_log_on_token_message(self, account_name: str, steam_id:int, access_token: str, cell_id: int, machine_id: bytes, os_value: int):
         
+        try:
+            private_ip = int(ipaddress.IPv4Address(self._socket.local_address[0]))
+        except ValueError:
+            private_ip = 0 #connected through IPv6
+
         resetSteamIDAfterThisCall : bool = False
         if (self.confirmed_steam_id is None):
             resetSteamIDAfterThisCall = True
@@ -427,7 +367,7 @@ class ProtobufClient:
         message.cell_id = cell_id
         message.client_language = "english"
         message.client_os_type = os_value if os_value >= 0 else 0
-        message.obfuscated_private_ip.v4 = await self._get_obfuscated_private_ip()
+        message.obfuscated_private_ip.v4 = private_ip ^ self._IP_OBFUSCATION_MASK
         message.qos_level = 3
         message.machine_id = machine_id
         message.account_name = account_name
@@ -469,14 +409,6 @@ class ProtobufClient:
             await self.log_on_token_handler(result, message.client_supplied_steamid, account_id)
         else:
             logger.warning("NO LOGIN TOKEN HANDLER SET!")
-
-    async def send_log_off_message(self):
-        message = CMsgClientLogOff()
-        logger.info("Sending log off message")
-        try:
-            await self._send(EMsg.ClientLogOff, message)
-        except Exception as e:
-            logger.error(f"Unable to send logoff message {repr(e)}")
 
     #retrieve info
 
@@ -553,13 +485,6 @@ class ProtobufClient:
             if self._achievement_timeout_tasks.get(game_id) is asyncio.current_task():
                 self._achievement_timeout_tasks.pop(game_id, None)
 
-    async def _import_game_time(self):
-        logger.info("Importing game times")
-        job_id = next(self._job_id_iterator)
-        message = CPlayer_GetLastPlayedTimes_Request()
-        message.min_last_played = 0
-        await self._send(EMsg.ServiceMethodCallFromClient, message, job_id, None, GET_LAST_PLAYED_TIMES)
-
     async def set_persona_state(self, state):
         message = CMsgClientChangeStatus()
         message.persona_state = state
@@ -575,14 +500,6 @@ class ProtobufClient:
         message.friends.extend(users)
         message.persona_state_requested = flags
         await self._send(EMsg.ClientRequestFriendData, message)
-
-    async def _import_collections(self):
-        job_id = next(self._job_id_iterator)
-        message = CCloudConfigStore_Download_Request()
-        message_inside = CCloudConfigStore_NamespaceVersion()
-        message_inside.enamespace = 1
-        message.versions.append(message_inside)
-        await self._send(EMsg.ServiceMethodCallFromClient, message, job_id, None, CLOUD_CONFIG_DOWNLOAD)
 
     async def get_packages_info(self, steam_licenses: List[SteamLicense]):
         logger.info("Sending call %s with %d package_ids", repr(EMsg.ClientPICSProductInfoRequest), len(steam_licenses))
@@ -680,7 +597,12 @@ class ProtobufClient:
         elif emsg == EMsg.ClientLogOnResponse:
             await self._process_client_log_on_response(body)
         elif emsg == EMsg.ClientLoggedOff:
-            await self._process_client_logged_off(body)
+            message = CMsgClientLoggedOff()
+            message.ParseFromString(body)
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+            if self.log_off_handler is not None:
+                await self.log_off_handler(message.eresult)
         elif emsg == EMsg.ClientFriendsList:
             await self._process_client_friend_list(body)
         elif emsg == EMsg.ClientPersonaState:
@@ -689,10 +611,10 @@ class ProtobufClient:
             await self._process_license_list(body)
         elif emsg == EMsg.ClientPICSProductInfoResponse:
             await self._process_product_info_response(body)
-        elif emsg == EMsg.ClientAccountInfo:
-            await self._process_account_info(body)
         elif emsg == EMsg.ClientPlayerNicknameList:
-            await self._process_user_nicknames(body)
+            message = CMsgClientPlayerNicknameList()
+            message.ParseFromString(body)
+            await self.user_nicknames_handler({str(friend.steamid): friend.nickname for friend in message.nicknames})
         elif emsg == EMsg.ServiceMethod:
             await self._process_service_method_response(header.target_job_name, header.jobid_target, header.eresult, body)
         elif emsg == EMsg.ServiceMethodResponse:
@@ -719,34 +641,6 @@ class ProtobufClient:
             offset += size_bytes + size
         logger.debug("Finished processing message Multi")
 
-    async def _process_account_info(self, body):
-        logger.debug("Processing message ClientAccountInfo")
-        #message = CMsgClientAccountInfo()
-        #message.ParseFromString(body)
-        logger.info("Client Account Info Message currently unused. It it redundant")
-
-    async def _process_client_logged_off(self, body):
-        logger.debug("Processing message ClientLoggedOff")
-        message = CMsgClientLoggedOff()
-        message.ParseFromString(body)
-        result = message.eresult
-
-        if self._heartbeat_task is not None:
-            self._heartbeat_task.cancel()
-
-        if self.log_off_handler is not None:
-            await self.log_off_handler(result)
-
-    async def _process_user_nicknames(self, body):
-        logger.debug("Processing message ClientPlayerNicknameList")
-        message = CMsgClientPlayerNicknameList()
-        message.ParseFromString(body)
-        nicknames = {}
-        for player_nickname in message.nicknames:
-            nicknames[str(player_nickname.steamid)] = player_nickname.nickname
-
-        await self.user_nicknames_handler(nicknames)
-
     async def _process_client_friend_list(self, body):
         logger.debug("Processing message ClientFriendsList")
         if self.relationship_handler is None:
@@ -757,8 +651,7 @@ class ProtobufClient:
         friends = {}
         for relationship in message.friends:
             steam_id = relationship.ulfriendid
-            details = SteamId.parse(steam_id)
-            if details.type_ == EAccountType.Individual:
+            if (steam_id >> 52) & 0xF == EAccountType.Individual: #bits 52 to 55 hold the type of account
                 friends[steam_id] = EFriendRelationship(relationship.efriendrelationship)
 
         await self.relationship_handler(message.bincremental, friends)
@@ -906,81 +799,6 @@ class ProtobufClient:
 
         return parsed_packages, parsed_apps
 
-    async def _process_rich_presence_translations(self, body):
-        message = CCommunity_GetAppRichPresenceLocalization_Response()
-        message.ParseFromString(body)
-
-        # keeping info log for further rich presence improvements
-        logger.debug(f"Received information about rich presence translations for {message.appid}")
-        await self.translations_handler(message.appid, message.token_lists)
-
-    async def _process_user_achievements_response(self, target_job_id, body):
-        game_id = self._job_context_map.pop(target_job_id, None)
-        if game_id is None:
-            logger.warning("Received user achievements for an unknown job")
-            return
-
-        message = CPlayer_GetUserAchievements_Response()
-        message.ParseFromString(body)
-        if self.user_achievements_handler is not None:
-            result = self.user_achievements_handler(game_id, message)
-            if asyncio.iscoroutine(result):
-                await result
-        self._complete_achievement_job(game_id, target_job_id)
-
-    async def _process_game_achievements_response(self, target_job_id, body):
-        game_id = self._job_context_map.pop(target_job_id, None)
-        if game_id is None:
-            logger.warning("Received achievement schema for an unknown job")
-            return
-
-        message = CPlayer_GetGameAchievements_Response()
-        message.ParseFromString(body)
-        if self.game_achievements_handler is not None:
-            result = self.game_achievements_handler(game_id, message)
-            if asyncio.iscoroutine(result):
-                await result
-        self._complete_achievement_job(game_id, target_job_id)
-
-    def _complete_achievement_job(self, game_id: str, job_id: int):
-        self._achievement_request_types.pop(job_id, None)
-        pending_job_ids = self._achievement_job_ids.get(game_id)
-        if pending_job_ids is None:
-            return
-
-        pending_job_ids.discard(job_id)
-        if pending_job_ids:
-            return
-
-        self._achievement_job_ids.pop(game_id, None)
-        self._achievement_attempts.pop(game_id, None)
-        self._jobs_changed.set() #a slot is free
-        timeout_task = self._achievement_timeout_tasks.pop(game_id, None)
-        if timeout_task is not None:
-            timeout_task.cancel()
-
-    async def _process_user_time_response(self, body):
-        message = CPlayer_GetLastPlayedTimes_Response()
-        message.ParseFromString(body)
-        for game in message.games:
-            await self.times_handler(game.appid, game.playtime_forever, game.last_playtime)
-        await self.times_import_finished_handler(True)
-
-    async def _process_collections_response(self, body):
-        message = CCloudConfigStore_Download_Response()
-        message.ParseFromString(body)
-
-        for data in message.data:
-            for entry in data.entries:
-                if entry.is_deleted:
-                    continue
-                try:
-                    loaded_val = json.loads(entry.value)
-                    self.collections['collections'][loaded_val['name']] = loaded_val['added']
-                except (ValueError, KeyError, TypeError):
-                    pass #not a collection
-        self.collections['event'].set()
-
     async def _process_service_method_response(self, target_job_name, target_job_id, eresult, body):
         target_job_name = self._achievement_request_types.get(target_job_id, target_job_name)
         logger.debug("Processing message ServiceMethodResponse %s", target_job_name)
@@ -989,26 +807,70 @@ class ProtobufClient:
                            self._job_context_map.get(target_job_id), eresult)
             return
         if target_job_name == GET_APP_RICH_PRESENCE:
-            await self._process_rich_presence_translations(body)
+            message = CCommunity_GetAppRichPresenceLocalization_Response()
+            message.ParseFromString(body)
+            await self.translations_handler(message.appid, message.token_lists)
         elif target_job_name == GET_LAST_PLAYED_TIMES:
-            await self._process_user_time_response(body)
+            message = CPlayer_GetLastPlayedTimes_Response()
+            message.ParseFromString(body)
+            for game in message.games:
+                self.times_handler(str(game.appid), game.playtime_forever, game.last_playtime)
+            self.times_import_finished_handler(True)
         elif target_job_name == CLOUD_CONFIG_DOWNLOAD:
-            await self._process_collections_response(body)
-        elif target_job_name == GET_USER_ACHIEVEMENTS:
-            await self._process_user_achievements_response(target_job_id, body)
-        elif target_job_name == GET_GAME_ACHIEVEMENTS:
-            await self._process_game_achievements_response(target_job_id, body)
+            message = CCloudConfigStore_Download_Response()
+            message.ParseFromString(body)
+            for entry in (entry for data in message.data for entry in data.entries if not entry.is_deleted):
+                try:
+                    collection = json.loads(entry.value)
+                    self.collections['collections'][collection['name']] = collection['added']
+                except (ValueError, KeyError, TypeError):
+                    pass #not a collection
+            self.collections['event'].set()
+        elif target_job_name in (GET_USER_ACHIEVEMENTS, GET_GAME_ACHIEVEMENTS):
+            game_id = self._job_context_map.pop(target_job_id, None)
+            if game_id is None:
+                logger.warning("Received achievements for an unknown job")
+                return
+            if target_job_name == GET_USER_ACHIEVEMENTS:
+                message, handler = CPlayer_GetUserAchievements_Response(), self.user_achievements_handler
+            else:
+                message, handler = CPlayer_GetGameAchievements_Response(), self.game_achievements_handler
+            message.ParseFromString(body)
+            handler(game_id, message)
+
+            self._achievement_request_types.pop(target_job_id, None)
+            pending_job_ids = self._achievement_job_ids.get(game_id)
+            if pending_job_ids is None:
+                return
+            pending_job_ids.discard(target_job_id)
+            if not pending_job_ids:
+                del self._achievement_job_ids[game_id]
+                self._achievement_attempts.pop(game_id, None)
+                self._jobs_changed.set() #a slot is free
+                timeout_task = self._achievement_timeout_tasks.pop(game_id, None)
+                if timeout_task is not None:
+                    timeout_task.cancel()
         #elif target_job_name == REQUEST_FRIEND_PERSONA_STATES:
             #pass #no idea what to do here. for now, having it error will let me know when it's called so i can see wtf to do with it.
         elif target_job_name == GET_RSA_KEY:
-            await self._process_rsa(eresult, body)
+            message = CAuthentication_GetPasswordRSAPublicKey_Response()
+            message.ParseFromString(body)
+            await self.rsa_handler(eresult, int(message.publickey_mod, 16), int(message.publickey_exp, 16), message.timestamp)
         elif target_job_name == LOGIN_CREDENTIALS:
-            await self._process_login(eresult, body)
+            message = CAuthentication_BeginAuthSessionViaCredentials_Response()
+            message.ParseFromString(body)
+            await self.login_handler(eresult, message)
         elif target_job_name == LOGIN_QR:
-            await self._process_qr_login(eresult, body)
+            message = CAuthentication_BeginAuthSessionViaQR_Response()
+            message.ParseFromString(body)
+            await self.qr_login_handler(eresult, message)
         elif target_job_name == UPDATE_TWO_FACTOR:
-            await self._process_steamguard_update(eresult, body)
+            message = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Response()
+            message.ParseFromString(body)
+            await self.two_factor_update_handler(eresult, message.agreement_session_url)
         elif target_job_name == CHECK_AUTHENTICATION_STATUS:
-            await self._process_auth_poll_status(eresult, body)
+            message = CAuthentication_PollAuthSessionStatus_Response()
+            message.ParseFromString(body)
+            await self.poll_status_handler(eresult, message)
         else:
             logger.debug("Ignored service message %s", target_job_name)

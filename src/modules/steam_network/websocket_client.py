@@ -1,13 +1,12 @@
 import asyncio
 import base64
 import json
-from asyncio.futures import Future
 import logging
 import random
 import ssl
 from dataclasses import dataclass
 from itertools import count
-from typing import Callable, Optional, Any, Dict, List
+from typing import Callable, Optional, Any, Dict
 
 import websockets.exceptions
 from websockets.asyncio.client import ClientConnection, connect
@@ -43,24 +42,6 @@ CONNECT_TIMEOUT_SECONDS = 5
 STABLE_CONNECTION_SECONDS = 30
 MAX_INCOMING_MESSAGE_SIZE = 2**24
 BLACKLISTED_CM_EXPIRATION_SEC = 300
-
-
-async def sleep(seconds: int):
-    await asyncio.sleep(seconds)
-
-
-def asyncio_future() -> Future:
-    loop = asyncio.get_event_loop()
-    return loop.create_future()
-
-
-def steam_id_from_token(token: str) -> int:
-    """Read the account from a login token. Steam doesn't send it separately after a QR login."""
-    try:
-        payload = token.split(".")[1]
-        return int(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"])
-    except (IndexError, KeyError, TypeError, ValueError):
-        raise UnknownBackendResponse()
 
 
 @dataclass
@@ -137,7 +118,7 @@ class WebSocketClient:
             self._auth_results.put_nowait((self._unanswered_auth_request['id'], result))
             self._unanswered_auth_request = None
 
-    async def run(self, create_future_factory: Callable[[], Future]=asyncio_future):
+    async def run(self):
         #this loop lets us recover from certain errors by restarting the tasks that handle logging in and receiving information from Steam.
         #we expect it to run once, close down normally, then break the while loop. But when we hit an error we can recover from, we need to start over. 
         while True:
@@ -147,7 +128,7 @@ class WebSocketClient:
 
                 protocol_client = self._require_protocol_client()
                 run_task = asyncio.create_task(protocol_client.run())
-                auth_lost = create_future_factory()
+                auth_lost = asyncio.get_running_loop().create_future()
                 auth_task = asyncio.create_task(self._all_auth_calls(auth_lost))
                 try:
                     done, _ = await asyncio.wait({run_task, auth_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -219,25 +200,23 @@ class WebSocketClient:
 
             await self._close_socket()
             await self._close_protocol_client()
-            await self._wait_before_reconnecting(offline)
+
+            #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
+            if self._was_connection_stable():
+                self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
+            #Forget the ended connection. Otherwise its long life would excuse every failure that follows.
+            self._connected_at = None
+            self._current_ws_address = None
+            if self._failed_connections:
+                delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)
+                delay *= random.uniform(0.8, 1.2)
+                logger.info("Reconnecting in %d seconds", delay)
+                self._connection_lost_callback(offline)
+                await asyncio.sleep(delay)
+            self._failed_connections += 1
 
     def _was_connection_stable(self) -> bool:
         return self._connected_at is not None and asyncio.get_running_loop().time() - self._connected_at > STABLE_CONNECTION_SECONDS
-
-    async def _wait_before_reconnecting(self, offline: bool):
-        #A single drop reconnects at once. Repeated failures wait longer each time, so that an outage isn't hammered.
-        if self._was_connection_stable():
-            self._failed_connections = 0 #Steam also drops idle connections, for example while the user is typing a password
-        #Forget the ended connection. Otherwise its long life would excuse every failure that follows.
-        self._connected_at = None
-        self._current_ws_address = None
-        if self._failed_connections:
-            delay = min(RECONNECT_INTERVAL_SECONDS * 2 ** (self._failed_connections - 1), MAX_RECONNECT_INTERVAL_SECONDS)
-            delay *= random.uniform(0.8, 1.2)
-            logger.info("Reconnecting in %d seconds", delay)
-            self._connection_lost_callback(offline)
-            await sleep(delay)
-        self._failed_connections += 1
 
     def _report_auth_lost(self):
         self._logged_in = False
@@ -324,15 +303,6 @@ class WebSocketClient:
         return await self._require_protocol_client().retrieve_collections()
 
 
-    async def _connect(self, ws_address: str) -> ClientConnection:
-        return await connect(
-            ws_address,
-            ssl=self._ssl_context if ws_address.startswith("wss:") else None,
-            max_size=MAX_INCOMING_MESSAGE_SIZE,
-            open_timeout=CONNECT_TIMEOUT_SECONDS,
-            proxy=None,
-        )
-
     async def _ensure_connected(self):
         if self._protocol_client is not None:
             return # already connected
@@ -341,7 +311,13 @@ class WebSocketClient:
             async for ws_address in self._websocket_list.get(self.used_server_cell_id):
                 self._current_ws_address = ws_address
                 try:
-                    self._websocket = await self._connect(ws_address)
+                    self._websocket = await connect(
+                        ws_address,
+                        ssl=self._ssl_context if ws_address.startswith("wss:") else None,
+                        max_size=MAX_INCOMING_MESSAGE_SIZE,
+                        open_timeout=CONNECT_TIMEOUT_SECONDS,
+                        proxy=None,
+                    )
                     self._protocol_client = ProtocolClient(self._websocket, self._friends_cache, self._games_cache, self._translations_cache, self._stats_cache, self._times_cache, self._authentication_cache, self._user_info_cache, self._local_machine_cache, self.used_server_cell_id)
                     logger.info(f'Connected to Steam on CM {ws_address} on cell_id {self.used_server_cell_id}. Sending Hello')
                     await self._require_protocol_client().finish_handshake()
@@ -358,7 +334,7 @@ class WebSocketClient:
                 RECONNECT_INTERVAL_SECONDS
             )
             self._connection_lost_callback(True)
-            await sleep(RECONNECT_INTERVAL_SECONDS)
+            await asyncio.sleep(RECONNECT_INTERVAL_SECONDS)
 
     async def _all_auth_calls(self, auth_lost_future):
         async def auth_lost_handler(error):
@@ -404,7 +380,7 @@ class WebSocketClient:
                         if (self._steam_polling_data is not None and self._steam_polling_data.has_valid_confirmation_method()):
                             
                             self._user_info_cache.account_username = username
-                            self._authentication_cache.update_authentication_cache(self._steam_polling_data.allowed_confirmations, self._steam_polling_data.extended_error_message)
+                            self._authentication_cache.update_authentication_cache(self._steam_polling_data.allowed_confirmations)
 
                             method, _ = self._authentication_cache.two_factor_allowed_methods[0]
                             ret_code = to_UserAction(method)
@@ -475,7 +451,13 @@ class WebSocketClient:
             self.qr_login = None
             return UserActionRequired.TwoFactorExpired
         if message.refresh_token:
-            self._user_info_cache.steam_id = steam_id_from_token(message.refresh_token)
+            #Steam doesn't send the account separately after a QR login, but the token names it
+            try:
+                payload = message.refresh_token.split(".")[1]
+                account = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+                self._user_info_cache.steam_id = int(account["sub"])
+            except (IndexError, KeyError, TypeError, ValueError):
+                raise UnknownBackendResponse()
             self._user_info_cache.account_username = message.account_name
             self._user_info_cache.persona_name = message.account_name
             self._user_info_cache.access_token = message.access_token

@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Any, Callable, List, TYPE_CHECKING, Optional, Tuple, Dict
+from typing import Any, Callable, List, Optional, Tuple, Dict
 
 from galaxy.api.errors import BackendTimeout, UnknownBackendResponse
 
@@ -19,7 +19,7 @@ from .user_info_cache import UserInfoCache
 from .times_cache import TimesCache
 from .authentication_cache import AuthenticationCache
 
-from .enums import TwoFactorMethod, UserActionRequired, to_TwoFactorWithMessage, to_EAuthSessionGuardType
+from .enums import TwoFactorMethod, UserActionRequired, GUARD_TYPES
 from .utils import get_os, translate_error
 from .machine_id import machine_id
 
@@ -27,6 +27,7 @@ from .protocol.messages.steammessages_auth_pb2 import (
     CAuthentication_BeginAuthSessionViaQR_Response,  # pyright: ignore[reportAttributeAccessIssue]
     CAuthentication_BeginAuthSessionViaCredentials_Response,  # pyright: ignore[reportAttributeAccessIssue]
     CAuthentication_PollAuthSessionStatus_Response,  # pyright: ignore[reportAttributeAccessIssue]
+    EAuthSessionGuardType,  # pyright: ignore[reportAttributeAccessIssue]
 )
 
 from .protocol.messages.steammessages_player_pb2 import (
@@ -75,7 +76,7 @@ class ProtocolClient:
         self._protobuf_client.log_off_handler = self._log_off_handler
         #retrieve data
         self._protobuf_client.relationship_handler = self._relationship_handler
-        self._protobuf_client.user_info_handler = self._user_info_handler
+        self._protobuf_client.user_info_handler = self._friends_cache.update
         self._protobuf_client.user_nicknames_handler = self._user_nicknames_handler
         self._protobuf_client.app_info_handler = self._games_cache.set_app
         self._protobuf_client.app_unavailable_handler = self._games_cache.skip_app
@@ -86,8 +87,8 @@ class ProtocolClient:
         self._protobuf_client.user_achievements_handler = self._user_achievements_handler
         self._protobuf_client.game_achievements_handler = self._game_achievements_handler
         self._protobuf_client.achievement_timeout_handler = self._achievement_timeout_handler
-        self._protobuf_client.times_handler = self._times_handler
-        self._protobuf_client.times_import_finished_handler = self._times_import_finished_handler
+        self._protobuf_client.times_handler = self._times_cache.update_time
+        self._protobuf_client.times_import_finished_handler = self._times_cache.times_import_finished
 
         self._auth_lost_handler = None
         self._rsa_future: Optional[Future] = None
@@ -102,12 +103,8 @@ class ProtocolClient:
         self._used_server_cell_id : int = used_server_cell_id
         self._local_machine_cache : LocalMachineCache = local_machine_cache
         if not self._local_machine_cache.machine_id:
-            self._local_machine_cache.machine_id = self._generate_machine_id()
+            self._local_machine_cache.machine_id = machine_id()
         self._machine_id : bytes = self._local_machine_cache.machine_id
-
-    @staticmethod
-    def _generate_machine_id() -> bytes:
-        return machine_id()
 
     async def close(self, send_log_off):
         await self._protobuf_client.close(send_log_off)
@@ -184,9 +181,13 @@ class ProtocolClient:
             if self._user_info_cache.steam_id != message.steamid:
                 self._user_info_cache.steam_id = message.steamid;
 
-            allowables_with_message : dict[TwoFactorMethod, str]= dict(map(to_TwoFactorWithMessage, message.allowed_confirmations))
+            methods = {guard_type: method for method, guard_type in GUARD_TYPES.items()}
+            allowables_with_message : dict[TwoFactorMethod, str] = {
+                methods.get(confirmation.confirmation_type, TwoFactorMethod.Unknown): confirmation.associated_message
+                for confirmation in message.allowed_confirmations
+            }
 
-            data = SteamPollingData(message.client_id, message.steamid, message.request_id, message.interval, allowables_with_message, message.extended_error_message)
+            data = SteamPollingData(message.client_id, message.steamid, message.request_id, allowables_with_message)
 
         if self._login_future is not None:
             self._login_future.set_result((result, data))
@@ -223,8 +224,8 @@ class ProtocolClient:
     async def update_two_factor(self, client_id: int, steam_id:int, code: str, method: TwoFactorMethod, auth_lost_handler:Callable) -> UserActionRequired:
         loop = asyncio.get_running_loop()
         self._two_factor_future = loop.create_future()
-        converted_meth = to_EAuthSessionGuardType(method)
-        await self._protobuf_client.update_steamguard_data(client_id, steam_id, code, converted_meth)
+        guard_type = GUARD_TYPES.get(method, EAuthSessionGuardType.k_EAuthSessionGuardType_Unknown)
+        await self._protobuf_client.update_steamguard_data(client_id, steam_id, code, guard_type)
         result = await self._two_factor_future
         self._two_factor_future = None
         logger.info ("GOT TWO FACTOR UPDATE RESULT IN PROTOCOL CLIENT")
@@ -300,14 +301,12 @@ class ProtocolClient:
         else:
             logger.warning("NO FUTURE SET")
 
-    #async def finalize_login(self, username:str, refresh_token:str, auth_lost_handler : Callable) -> UserActionRequired:
     async def finalize_login(self, username:str, steam_id:int, refresh_token:str, auth_lost_handler : Callable) -> UserActionRequired:
         loop = asyncio.get_running_loop()
         self._token_login_future = loop.create_future()
 
         os_value = get_os()
 
-        #await self._protobuf_client.send_log_on_token_message(username, refresh_token, self._used_server_cell_id, self._machine_id, os_value)
         await self._protobuf_client.send_log_on_token_message(username, steam_id, refresh_token, self._used_server_cell_id, self._machine_id, os_value)
         (result, steam_id) = await self._token_login_future
         self._token_login_future = None
@@ -389,9 +388,6 @@ class ProtocolClient:
         if new_friends:
             await self._protobuf_client.get_friends_statuses()
             await self._protobuf_client.get_user_infos(new_friends, self._STATUS_FLAG)
-
-    async def _user_info_handler(self, user_id, user_info):
-        await self._friends_cache.update(user_id, user_info)
 
     async def _user_nicknames_handler(self, nicknames):
         logger.info("Received %d nicknames", len(nicknames))
@@ -493,9 +489,3 @@ class ProtocolClient:
         self._user_achievements.pop(game_id, None)
         self._game_achievement_schemas.pop(game_id, None)
         self._stats_cache.fail([game_id])
-
-    async def _times_handler(self, game_id, time_played, last_played):
-        self._times_cache.update_time(str(game_id), time_played, last_played)
-
-    async def _times_import_finished_handler(self, finished):
-        self._times_cache.times_import_finished(finished)

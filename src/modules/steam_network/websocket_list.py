@@ -1,5 +1,5 @@
 import logging
-from typing import List, AsyncGenerator, Dict
+from typing import AsyncGenerator, Dict
 import time
 from urllib.parse import urlsplit
 
@@ -10,10 +10,6 @@ logger = logging.getLogger(__name__)
 
 Timeout = float
 HostName = str
-
-
-def current_time() -> float:
-    return time.time()
 
 
 class WebSocketList:
@@ -29,16 +25,13 @@ class WebSocketList:
         return host
     
     def add_server_to_ignored(self, socket_addr: str, timeout_sec: int):
-        self._servers_blacklist[self.__host_name(socket_addr)] = current_time() + timeout_sec
-
-    async def _fetch_new_list(self, cell_id: int) -> List[str]:
-        servers = await self._http_client.get_servers(cell_id)
-        logger.debug("Got servers from backend: %s", str(servers))
-        return [f"wss://{server}/cmsocket/" for server in servers]
+        self._servers_blacklist[self.__host_name(socket_addr)] = time.time() + timeout_sec
 
     async def get(self, cell_id: int) -> AsyncGenerator[str, None]:
-        sockets = await self._fetch_new_list(cell_id)
-        now = current_time()
+        servers = await self._http_client.get_servers(cell_id)
+        logger.debug("Got servers from backend: %s", str(servers))
+        sockets = [f"wss://{server}/cmsocket/" for server in servers]
+        now = time.time()
         usable = [socket for socket in sockets if now > self._servers_blacklist.get(self.__host_name(socket), 0)]
         if len(usable) < len(sockets):
             logger.info("Avoiding %d of %d servers after recent failures", len(sockets) - len(usable), len(sockets))
