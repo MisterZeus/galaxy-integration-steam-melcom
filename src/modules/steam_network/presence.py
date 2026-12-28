@@ -10,13 +10,6 @@ import asyncio
 logger = logging.getLogger(__name__)
 
 
-def _translate_string(game_id, string, translations_cache):
-    token_list = translations_cache[int(game_id)]
-    for token in token_list.tokens:
-        if token.name.lower() == string.lower():
-            return token.value
-
-
 async def _translate_presence(user_info, status : str , token_list):
                     replaced = True
                     max_depth = 10

@@ -3,7 +3,7 @@ import hashlib
 import logging
 import ssl
 import webbrowser
-from typing import Callable, List, Any, Dict, Union, cast, Optional
+from typing import Callable, List, Any, Dict, Union, Optional
 from urllib import parse
 
 from asyncio import Task

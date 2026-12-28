@@ -7,7 +7,7 @@ import random
 import ssl
 from dataclasses import dataclass
 from itertools import count
-from typing import Callable, Optional, Any, Dict, List
+from typing import Callable, Optional, Any, Dict
 
 import websockets.exceptions
 from websockets.asyncio.client import ClientConnection, connect
@@ -404,7 +404,7 @@ class WebSocketClient:
                         if (self._steam_polling_data is not None and self._steam_polling_data.has_valid_confirmation_method()):
                             
                             self._user_info_cache.account_username = username
-                            self._authentication_cache.update_authentication_cache(self._steam_polling_data.allowed_confirmations, self._steam_polling_data.extended_error_message)
+                            self._authentication_cache.update_authentication_cache(self._steam_polling_data.allowed_confirmations)
 
                             method, _ = self._authentication_cache.two_factor_allowed_methods[0]
                             ret_code = to_UserAction(method)

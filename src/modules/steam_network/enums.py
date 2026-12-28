@@ -9,7 +9,6 @@ import pathlib
 import logging
 
 from .protocol.messages.steammessages_auth_pb2 import CAuthentication_AllowedConfirmation, EAuthSessionGuardType  # pyright: ignore[reportAttributeAccessIssue]
-from pprint import pformat
 
 from google.protobuf.internal.enum_type_wrapper import EnumTypeWrapper
 
@@ -138,12 +137,6 @@ class TwoFactorMethod(enum.IntEnum):
     #EmailConfirm = 5 #Does not exist? Likely something Steam thought about implementing and decided not to. if that changes, we can support it. 
     
 
-def to_TwoFactorMethod(auth_enum : Union[CAuthentication_AllowedConfirmation, EnumTypeWrapper]) -> TwoFactorMethod:
-    if (isinstance(auth_enum, CAuthentication_AllowedConfirmation)):
-        auth_enum = auth_enum.confirmation_type
-    ret_val, _ = _to_TwoFactorMethod(auth_enum, None)
-    return ret_val
-    
 def _to_TwoFactorMethod(auth_enum: EnumTypeWrapper, msg: MessageType) -> Tuple[TwoFactorMethod, MessageType]:
     if (auth_enum == EAuthSessionGuardType.k_EAuthSessionGuardType_None):
         return (TwoFactorMethod.Nothing, msg)
@@ -190,14 +183,3 @@ def to_UserAction(method: TwoFactorMethod) -> UserActionRequired:
         return UserActionRequired.TwoFactorRequired
     else: #if TwoFactorMethod.InvalidAuthData or an invalid number
         return UserActionRequired.InvalidAuthData
-
-#may be used in the future to help display additional errors on the HTML page. for now they are unused and therefore commented out. 
-#class DisplayErrors(enum):
-#    """Enumeration to help us display errors in our custom webpage. 
-#    Each name is associated with an error url parameter.
-#    """
-#    INVALID_USER                = "inv-user"
-#    PASSWORD_INCORRECT          = "bad-pass"
-#    STEAM_GUARD_EXPIRED         = "2fa-expired"
-#    STEAM_GUARD_INCORRECT       = "2fa-incorrect"
-#    MOBILE_CONFIRM_NOT_COMPLETE = "2fa-not-confirmed"

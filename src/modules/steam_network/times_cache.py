@@ -8,7 +8,6 @@ logger = logging.getLogger(__name__)
 class TimesCache(ProtoCache):
     def __init__(self):
         super(TimesCache, self).__init__()
-        self._games_to_import = []
         self._times_imported = True
 
     def start_game_times_import(self):
@@ -20,9 +19,6 @@ class TimesCache(ProtoCache):
     def import_in_progress(self):
         self._update_ready_state()
         return not self._ready_event.is_set()
-
-    def __iter__(self):
-        yield from self._info_map.items()
 
     def times_import_finished(self, finished):
         self._times_imported = finished

@@ -1,4 +1,4 @@
-from typing import Optional, List, Tuple, Dict
+from typing import List, Tuple, Dict
 from .enums import TwoFactorMethod
 
 
@@ -10,19 +10,10 @@ class AuthenticationCache:
     def __init__(self):
        #pairs of Two Factor methods and their any related message if provided. This is not a dict because we prioritize different methods and therefore a sorted list of tuples makes more sense than a dict. 
         self._two_factor_allowed_methods: List[Tuple[TwoFactorMethod, str]] = []
-        self._error_message: Optional[str] = None #used to display specific errors. Things like "passcode expired" or "password incorrect" or "username does not exist"
 
     @property
     def two_factor_allowed_methods(self) -> List[Tuple[TwoFactorMethod, str]]:
         return self._two_factor_allowed_methods
-
-    @property
-    def error_message(self):
-        return self._error_message
-
-    @error_message.setter
-    def error_message(self, val):
-        self._error_message = val
 
     #provides a priority for our list based on two factor method
     def _auth_priority(self, methodPair : Tuple[TwoFactorMethod, str]) -> int:
@@ -40,8 +31,7 @@ class AuthenticationCache:
         else:
             return -1
 
-    def update_authentication_cache(self, two_factor_dict: Dict[TwoFactorMethod, str], error_message: str):
-        self._error_message = error_message
+    def update_authentication_cache(self, two_factor_dict: Dict[TwoFactorMethod, str]):
         self._two_factor_allowed_methods = []
         for (key, value) in two_factor_dict.items():
             self._two_factor_allowed_methods.append((key, value))
