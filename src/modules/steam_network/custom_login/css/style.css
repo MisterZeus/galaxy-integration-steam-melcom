@@ -177,7 +177,27 @@ body.windows::-webkit-resizer {
 }
 
 .qr-login {
-    margin: 20px 0 15px;
+    margin: 8px 0;
     font-size: 13px;
     text-align: center;
+}
+
+.import-demos {
+    margin-top: 8px;
+    font-size: 13px;
+    text-align: center;
+}
+
+.import-demos label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
+
+.import-demos input[type=checkbox] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: #a380d1;
 }

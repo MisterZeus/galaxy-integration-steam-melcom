@@ -1,4 +1,5 @@
 import asyncio
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -13,7 +14,7 @@ from galaxy.api.types import Authentication, NextStep
 import backend_steam_network
 from backend_steam_network import SteamNetworkBackend
 from persistent_cache_state import PersistentCacheState
-from settings import Settings
+from settings import Settings, load_settings, settings_path
 from steam_network import secure_credential_storage, websocket_client
 from steam_network.protocol import protobuf_client
 from steam_network.protocol.consts import EResult
@@ -239,6 +240,46 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.steam.requested_apps)
         backend = await self.restart()
         self.assertEqual({"100", "110"}, {game.game_id for game in await backend.get_owned_games()})
+
+    async def test_tickbox_applies_to_the_first_import_and_is_saved(self):
+        self.add_other_apps()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}))
+        backend = self.start()
+        step = await backend.authenticate()
+        self.assertIn("import_demos=no", step.auth_params["start_uri"])
+
+        end_uri = "file:///C:/qr_start_finished?import_demos=yes"
+        self.assertRegex(end_uri, step.auth_params["end_uri_regex"])
+        step = await backend.pass_login_credentials("", {"end_uri": end_uri}, [])
+        self.assertIn("/window", step.auth_params["start_uri"])
+        self.assertTrue(load_settings().import_demos)
+        step = await backend.pass_login_credentials("", {"end_uri": "http://x/qr_password_finished"}, [])
+        self.assertIn("import_demos=yes", step.auth_params["start_uri"])
+
+        await backend.pass_login_credentials("", {"end_uri": "http://x/qr_start_finished"}, [])  # "Try again" keeps it
+        self.steam.qr_answers = ["approved"]
+        await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+        await backend.pass_login_credentials("", {"end_uri": "http://x/qr_approved_finished"}, [])
+        self.assertIn("200", {game.game_id for game in await backend.get_owned_games()})
+
+    async def test_tickbox_with_password_login(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}))
+        backend = self.start(Settings(import_demos=True))
+        await backend.authenticate()
+        step = await backend.pass_login_credentials("", {"end_uri": "file:///login_finished?" + urlencode(
+            {"username": USER, "password": PASSWORD, "import_demos": "no"})}, [])
+        self.assertIn("steamauthenticator", step.auth_params["start_uri"])
+        self.assertFalse(backend._games_cache.import_demos)
+        self.assertIn("import_demos = no", settings_path().read_text())
+
+    async def test_choice_applies_even_if_it_cannot_be_saved(self):
+        backend = self.start()
+        await backend.authenticate()
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            await backend.pass_login_credentials("", {"end_uri": "file:///qr_start_finished?import_demos=yes"}, [])
+        self.assertTrue(backend._games_cache.import_demos)
 
     async def test_new_demo_is_added_only_when_wanted(self):
         await self.log_in()

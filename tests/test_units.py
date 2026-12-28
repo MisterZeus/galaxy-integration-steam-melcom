@@ -243,7 +243,24 @@ class SettingsTest(unittest.TestCase):
         self.path.write_bytes(b"\xff\xfe\x00")
         self.assertEqual(settings.Settings(), settings.load_settings())
 
+    def test_saving_keeps_the_rest_of_the_file(self):
+        settings.load_settings()
+        self.path.write_text("; my note é\n[steam]\nother = 5\nImport_Demos: no\n", encoding="utf-8-sig")
+        self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+        self.assertEqual("; my note é\n[steam]\nother = 5\nimport_demos = yes\n", self.path.read_text(encoding="utf-8"))
+        self.assertTrue(settings.load_settings().import_demos)
+
+    def test_saving_repairs_missing_or_damaged_file(self):
+        for damaged in (None, b"nonsense", b"\xff\xfe\x00", b"[other]\nimport_demos = no\n"):
+            if damaged is not None:
+                self.path.write_bytes(damaged)
+            self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+            self.assertTrue(settings.load_settings().import_demos)
+            self.assertIn("; Also import demos", self.path.read_text())
+
     def test_unusable_location(self):
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            self.assertFalse(settings.save_settings(settings.Settings()))
         with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
             self.assertEqual(settings.Settings(), settings.load_settings())
 

@@ -73,7 +73,9 @@ The page comes from the plugin itself and can only be opened on your computer. Y
 
 ### Demos and Playtests
 
-Demos and playtests are not imported by default. To import them:
+Demos and playtests are not imported by default. To import them, tick **Also import demos and playtests** on the first page when you sign in to Steam.
+
+To change this later without signing in again:
 
 1. Close Galaxy and open this file in Notepad. The plugin creates it when it first starts.
 

@@ -2,7 +2,7 @@
   "name": "Galaxy Steam plugin",
   "platform": "steam",
   "guid": "ca27391f-2675-49b1-92c0-896d43afa4f8",
-  "version": "2.4.0-64bit",
+  "version": "2.5.0-64bit",
   "description": "Steam integration for GOG Galaxy 2.1+ (64-bit), based on melcom's plugin",
   "author": "MisterZeus",
   "url": "https://github.com/MisterZeus/galaxy-integration-steam-melcom",

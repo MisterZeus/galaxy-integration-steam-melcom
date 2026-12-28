@@ -4,6 +4,14 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.5.0-64bit
+
+### Added for Version 2.5.0-64bit
+
+- **Tickbox for demos and playtests:** The first sign-in page has an "Also import demos and playtests" option. It applies to both ways of signing in and is saved in the settings file.
+
+---
+
 ## Version 2.4.0-64bit
 
 ### Added for Version 2.4.0-64bit

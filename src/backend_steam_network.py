@@ -34,7 +34,7 @@ from galaxy.api.types import (
 from backend_interface import BackendInterface
 from client import CANONICAL_APP_ID_ALIASES, normalize_app_id
 from http_client import HttpClient
-from settings import Settings
+from settings import Settings, save_settings
 from persistent_cache_state import PersistentCacheState
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
@@ -217,17 +217,30 @@ class SteamNetworkBackend(BackendInterface):
 
         return fallbackData
 
+    def _login_page(self, errored: bool = False, **kwargs: str) -> NextStep:
+        import_demos = "yes" if self._games_cache.import_demos else "no"
+        return next_step_response_simple(DisplayUriHelper.LOGIN, errored, import_demos=import_demos, **kwargs)
+
+    def _apply_import_demos(self, end_uri: str):
+        """Take over the tickbox on the first sign-in page. The pages after it don't send one."""
+        choice = parse.parse_qs(parse.urlsplit(end_uri).query).get("import_demos", [""])[0]
+        import_demos = {"yes": True, "no": False}.get(choice, self._games_cache.import_demos)
+        if import_demos != self._games_cache.import_demos:
+            self._games_cache.import_demos = import_demos # applies now, even if it can't be saved
+            save_settings(Settings(import_demos=import_demos))
+
     async def pass_login_credentials(self, step, credentials: Dict[str, str], cookies):
         end_uri = credentials["end_uri"]
+        self._apply_import_demos(end_uri)
 
         if self._steam_run_task is None or self._steam_run_task.done():
             await self._start_session() # an earlier attempt ended it
 
-        if end_uri.endswith("/" + QrLoginUri.START):
+        if parse.urlsplit(end_uri).path.endswith("/" + QrLoginUri.START):
             return await self._start_qr_login()
         elif end_uri.endswith("/" + QrLoginUri.PASSWORD):
             await self._stop_qr_login()
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
         elif end_uri.endswith("/" + QrLoginUri.APPROVED):
             return await self._finish_qr_login()
         elif (DisplayUriHelper.LOGIN.EndUri() in end_uri):
@@ -258,7 +271,7 @@ class SteamNetworkBackend(BackendInterface):
         parsed_url = parse.urlsplit(credentials["end_uri"])
         params = parse.parse_qs(parsed_url.query)
         if ("password" not in params or "username" not in params):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
+            return self._login_page(True)
         user = params["username"][0]
         pws = self.sanitize_string(params["password"][0])
 
@@ -283,7 +296,7 @@ class SteamNetworkBackend(BackendInterface):
             else:
                 raise UnknownBackendResponse()
         else:
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
+            return self._login_page(True)
 
     async def _handle_steam_guard(self, credentials: Dict[str, str], method: TwoFactorMethod, fallback: DisplayUriHelper) -> Union[NextStep, Authentication]:
         parsed_url: parse.SplitResult = parse.urlsplit(credentials["end_uri"])
@@ -295,7 +308,7 @@ class SteamNetworkBackend(BackendInterface):
         if (result == UserActionRequired.NoActionConfirmLogin):
             return await self._handle_steam_guard_check(fallback, False)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true")
+            return self._login_page(True, expired="true")
         elif (result == UserActionRequired.InvalidAuthData):
             return next_step_response_simple(fallback, True)
         else:
@@ -324,7 +337,7 @@ class SteamNetworkBackend(BackendInterface):
                 logger.info("Mobile code 2FA failed, likely expired. Could also be wrong code, as steam seems to give the same response.")
             return next_step_response_simple(fallback, True, **kwargs)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true", **kwargs)
+            return self._login_page(True, expired="true", **kwargs)
         else:
             raise UnknownBackendResponse()
 
@@ -371,7 +384,7 @@ class SteamNetworkBackend(BackendInterface):
             await page.start()
         except OSError:
             logger.exception("Cannot show the QR code")
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
         self._qr_login_page = page
         self._qr_login_task = asyncio.create_task(self._run_qr_login(page))
         return next_step_response(page.window_url, QrLoginUri.REGEX)
@@ -414,7 +427,7 @@ class SteamNetworkBackend(BackendInterface):
     async def _finish_qr_login(self) -> Union[NextStep, Authentication]:
         if not self._user_info_cache.is_initialized():
             await self._stop_qr_login()
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
         authentication = await self._finish_auth_process()
         if self._qr_login_page is not None:
             asyncio.get_running_loop().call_later(QR_PAGE_LINGER, self._qr_login_page.close)
@@ -432,7 +445,7 @@ class SteamNetworkBackend(BackendInterface):
         await self._stop_qr_login()
         await self._start_session()
         if stored_credentials is None:
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
         else:
             return await self._authenticate_with_stored_credentials(stored_credentials)
 
@@ -445,12 +458,12 @@ class SteamNetworkBackend(BackendInterface):
             if (result != UserActionRequired.NoActionRequired):
                 logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
                 self._user_info_cache.Clear()
-                return next_step_response_simple(DisplayUriHelper.LOGIN)
+                return self._login_page()
             else:
                 return self._authentication_from_cache()
         else:
             logger.warning("User Info Cache not initialized properly. Falling back to normal login.")
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
 
     def _authentication_from_cache(self) -> Authentication:
         steam_id = self._user_info_cache.steam_id
