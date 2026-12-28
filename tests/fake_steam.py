@@ -147,6 +147,11 @@ class FakeSteam:
         if result == EResult.OK:
             await self.send_licenses(connection)
 
+    async def refuse_idle_connection(self):
+        """Steam does this to every connection that isn't logged in after about a minute."""
+        await self.send(self.connections[-1], EMsg.ClientLogOnResponse,
+                        login.CMsgClientLogonResponse(eresult=EResult.TryAnotherCM))
+
     async def send_licenses(self, connection):
         licenses = clientserver.CMsgClientLicenseList()
         for package_id, (owner, change_number, _) in self.packages.items():

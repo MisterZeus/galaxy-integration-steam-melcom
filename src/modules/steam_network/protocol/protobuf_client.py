@@ -86,7 +86,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 LOG_SENSITIVE_DATA = False
 MAX_INFLIGHT_JOBS = 8
-ACHIEVEMENT_RESPONSE_TIMEOUT = 30
+ACHIEVEMENT_RESPONSE_TIMEOUT = 10 #times the number of the attempt. Steam usually answers in a quarter of a second
 MAX_ACHIEVEMENT_ATTEMPTS = 3
 ACHIEVEMENT_RETRY_DELAY = 2
 PICS_APP_BATCH_SIZE = 1000
@@ -510,7 +510,8 @@ class ProtobufClient:
 
     async def _expire_achievement_request(self, game_id: str):
         try:
-            await asyncio.sleep(ACHIEVEMENT_RESPONSE_TIMEOUT)
+            timeout = ACHIEVEMENT_RESPONSE_TIMEOUT * self._achievement_attempts[game_id]
+            await asyncio.sleep(timeout)
             pending_job_ids = self._achievement_job_ids.pop(game_id, set())
             request_types = sorted({self._achievement_request_types.pop(job_id)
                                     for job_id in pending_job_ids})
@@ -525,7 +526,7 @@ class ProtobufClient:
                 logger.warning(
                     "Achievement responses timed out for %s after %ds (%d response(s) missing); "
                     "retrying attempt %d/%d after %ds",
-                    game_id, ACHIEVEMENT_RESPONSE_TIMEOUT, len(pending_job_ids),
+                    game_id, timeout, len(pending_job_ids),
                     attempt + 1, MAX_ACHIEVEMENT_ATTEMPTS, delay,
                 )
                 # Keep completed halves and retry missing responses through the bounded queue.
@@ -540,7 +541,7 @@ class ProtobufClient:
             logger.warning(
                 "Achievement responses timed out for %s after %ds (%d response(s) missing); "
                 "all %d attempts exhausted",
-                game_id, ACHIEVEMENT_RESPONSE_TIMEOUT, len(pending_job_ids), MAX_ACHIEVEMENT_ATTEMPTS,
+                game_id, timeout, len(pending_job_ids), MAX_ACHIEVEMENT_ATTEMPTS,
             )
             if self.achievement_timeout_handler is not None:
                 result = self.achievement_timeout_handler(game_id)
@@ -1006,5 +1007,4 @@ class ProtobufClient:
         elif target_job_name == CHECK_AUTHENTICATION_STATUS:
             await self._process_auth_poll_status(eresult, body)
         else:
-            logger.warning("Unparsed message, no idea what it is. Tell me")
-            logger.warning("job name: \"" + target_job_name + "\"")
+            logger.debug("Ignored service message %s", target_job_name)

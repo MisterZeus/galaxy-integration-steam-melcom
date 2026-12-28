@@ -4,6 +4,19 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.3.1-64bit
+
+First version with fixes from a test with a real Steam account.
+
+### Fixed for Version 2.3.1-64bit
+
+- **Running out of servers:** Steam drops every connection that isn't logged in after about a minute. This no longer counts as a server failure, so taking your time at the sign-in page is safe. If every server failed recently, the plugin tries them again instead of waiting.
+- **Slow first achievement import:** Steam sometimes leaves a few requests unanswered. They are repeated after 10 seconds instead of 30.
+- **Private logs:** The bundled Galaxy library still logged the names and IDs of friends and the full game list. The log now only shows what kind of message was sent and how many items it had.
+- **Smaller logs:** Messages that Steam sends unasked no longer cause warnings, and avoided servers take one line.
+
+---
+
 ## Version 2.3.0-64bit
 
 ### Added for Version 2.3.0-64bit

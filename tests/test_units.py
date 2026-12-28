@@ -14,12 +14,14 @@ import vdf
 
 import client
 import plugin
+from galaxy.api import jsonrpc
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
 from steam_network import qr_code, secure_credential_storage
 from steam_network.appinfo import parse_app_info
 from steam_network.games_cache import GamesCache
 from steam_network.qr_login import QrLoginPage
+from steam_network.websocket_list import WebSocketList
 
 KNOWN_QR_CODES = {
     'https://s.team/q/1/12345678901234567890': (29, 'f817921cab5d05a8'),
@@ -178,6 +180,45 @@ class HttpClientTest(unittest.IsolatedAsyncioTestCase):
             await self.fetch(b"HTTP/1.0 503 Busy\r\n\r\n")
         with self.assertRaises(NetworkError):
             await self.fetch(b"")
+
+
+class WebSocketListTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_servers_are_avoided_but_never_all(self):
+        http_client = mock.Mock(get_servers=mock.AsyncMock(return_value=["one.example:443", "two.example:443", "one.example:27018"]))
+        servers = WebSocketList(http_client)
+
+        async def hosts():
+            return [url.split("/")[2] async for url in servers.get(0)]
+
+        servers.add_server_to_ignored("wss://one.example:443/cmsocket/", 300)
+        self.assertEqual(["two.example:443"], await hosts())
+        servers.add_server_to_ignored("wss://two.example:443/cmsocket/", 300)
+        self.assertEqual(3, len(await hosts()))
+
+
+class LogPrivacyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_messages_are_logged_without_personal_data(self):
+        lines, writer = [], mock.Mock()
+        connection = jsonrpc.Connection(mock.Mock(), writer)
+
+        def log(*args):
+            template, *values = args
+            lines.append(template % tuple(values))
+
+        with mock.patch.object(jsonrpc, "logger", mock.Mock(info=log)):
+            friend = {"user_id": "76561190000000001", "user_name": "Alyx"}
+            connection._send_response("1", {"friend_info_list": [friend]})
+            connection._send_response("2", friend)
+            connection.send_notification("user_presence_updated", {"user_id": 76561190000000001, "presence": "Alyx"})
+            connection.send_notification("game_time_updated", {"game_id": "400", "x": None})
+            connection._log_request(jsonrpc.Request("start", {"user_id_list": ["76561190000000001"]}, "3"), False)
+        text = "\n".join(lines)
+        self.assertEqual(5, len(lines))
+        self.assertNotIn("Alyx", text)
+        self.assertNotIn("7656119", text)
+        self.assertIn("<1 items>", text)
+        self.assertIn("'game_id': '400'", text)
+        self.assertIn(b"Alyx", writer.write.call_args_list[0].args[0])  # Galaxy still gets everything
 
 
 class CredentialStorageTest(unittest.TestCase):
