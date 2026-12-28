@@ -63,7 +63,9 @@ class WindowsNotifier:
 
     def _run(self):
         try:
-            _register_app()
+            import winreg
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
+                winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
             toasts = Toasts()
         except Exception:
             logger.exception("Cannot use Windows notifications")
@@ -74,12 +76,6 @@ class WindowsNotifier:
                 logger.info("Sent a notification. Windows says they are %s", SETTINGS.get(setting, setting))
             except Exception:
                 logger.exception("Cannot show a notification")
-
-
-def _register_app():
-    import winreg
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
-        winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
 
 
 class Toasts:
