@@ -4,6 +4,15 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.6.1-64bit
+
+### Changed for Version 2.6.1-64bit
+
+- **Notifications stay in the notification centre:** They used to disappear for good after 12 seconds, and never arrived there while Do Not Disturb was on. They are now listed as "Steam in GOG Galaxy" instead of "Python".
+- **Blocked notifications:** The plugin log says when Windows' settings or a policy keep notifications from being shown.
+
+---
+
 ## Version 2.6.0-64bit
 
 ### Added for Version 2.6.0-64bit

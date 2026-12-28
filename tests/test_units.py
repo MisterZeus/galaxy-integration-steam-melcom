@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import hashlib
 import json
 import pathlib
@@ -312,28 +313,36 @@ class StatusTest(unittest.TestCase):
 
 
 class NotificationTest(unittest.TestCase):
-    def test_long_text_fits(self):
-        self.assertEqual("short", windows_notification.shorten("short", 256))
-        for text in ("x" * 300, "\U0001f3ae" * 200):
-            short = windows_notification.shorten(text, 256)
-            self.assertLess(len(short.encode("utf-16-le")) // 2, 256)
-            self.assertTrue(short.endswith("…"))
+    def test_xml(self):
+        self.assertEqual(
+            '<toast><visual><binding template="ToastGeneric"><text>Signed in.</text><text>Imported &lt;2&gt; &amp; 3. Bye.'
+            '</text></binding></visual><audio silent="true"/></toast>',
+            windows_notification.to_xml("Signed in. Imported <2> & 3. Bye.", False))
+        self.assertNotIn("audio", windows_notification.to_xml("Lost.", True))
 
     @unittest.skipUnless(sys.platform == "win32", "needs Windows")
-    def test_shows_and_cleans_up_on_windows(self):
+    def test_arrives_in_the_notification_centre(self):
+        toasts = windows_notification.Toasts()
+        manager = toasts.factory(
+            "Windows.UI.Notifications.ToastNotificationManager", "7ab93c52-0e48-4750-ba9d-1a4113981847")
+        history = toasts.query(toasts.get(manager, 6), "3bc3d253-2f31-4092-9129-8ad5abf067da")
+
+        def arrived():
+            size = ctypes.c_uint32()
+            toasts.call(toasts.get(history, 7, windows_notification.APP_ID), 7, ctypes.byref(size))
+            return size.value
+
+        before = arrived()
         notifier = windows_notification.WindowsNotifier()
-        with mock.patch.object(windows_notification.logger, "exception") as failed, \
-                mock.patch.object(windows_notification, "MIN_SECONDS_PER_MESSAGE", 0.2), \
-                mock.patch.object(windows_notification._TrayIcon, "show", autospec=True,
-                                  side_effect=windows_notification._TrayIcon.show) as show:
-            notifier.show("Steam connection lost.", True)
-            notifier.show("Steam connection restored é.")
-            time.sleep(1.5)
-            thread = notifier._thread
+        with mock.patch.object(windows_notification.logger, "exception") as failed:
+            notifier.show("Steam connection lost. Retrying about every 20 seconds.", True)
+            notifier.show("Steam connection restored after 3 minutes – é & <b>.")
             notifier.close()
-        self.assertFalse(thread.is_alive())
         failed.assert_not_called()
-        self.assertEqual(2, show.call_count)
+        deadline = time.monotonic() + 10
+        while arrived() < before + 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(before + 2, arrived())
 
 
 class CredentialStorageTest(unittest.TestCase):

@@ -1,37 +1,44 @@
-"""Shows Windows notifications through the notification area, with nothing but Windows' own functions.
+"""Shows Windows notifications, with nothing but Windows' own functions.
 
-Windows only shows a notification that belongs to an icon near the clock, and hides it together
-with the icon. So the icon appears with a message and goes away a little later.
+They stay in the notification centre after the pop-up is gone. Windows wants to know who sends them,
+so the plugin registers a name in the current user's part of the registry.
 """
 import logging
 import queue
 import sys
 import threading
-import time
+import uuid
 from typing import Optional
+from xml.sax.saxutils import escape
 
 logger = logging.getLogger(__name__)
 
-TITLE = "Steam in GOG Galaxy"
-SHOW_SECONDS = 12
-MIN_SECONDS_PER_MESSAGE = 5
+APP_ID = "MisterZeus.GalaxySteamPlugin"
+APP_NAME = "Steam in GOG Galaxy"
+REGISTRY_KEY = rf"Software\Classes\AppUserModelId\{APP_ID}"
 
-_NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0, 1, 2
-_NIF_ICON, _NIF_TIP, _NIF_INFO = 0x2, 0x4, 0x10
-_NIIF_INFO, _NIIF_WARNING, _NIIF_NOSOUND, _NIIF_RESPECT_QUIET_TIME = 0x1, 0x2, 0x10, 0x80
-_IDI_INFORMATION = 32516
-_PM_REMOVE = 1
+# Windows' answers to whether it will show our notifications
+SETTINGS = {
+    -1: "not set up yet",
+    0: "enabled",
+    1: "switched off for this app in Windows' settings",
+    2: "switched off for all apps in Windows' settings",
+    3: "switched off by a group policy",
+    4: "not allowed by the app's manifest",
+}
 
 
 def is_supported() -> bool:
     return sys.platform == "win32"
 
 
-def shorten(text: str, limit: int) -> str:
-    """Cut a text to the size of a Windows field, which counts in UTF-16 units and ends with a zero."""
-    if len(text.encode("utf-16-le")) // 2 < limit:
-        return text
-    return text.encode("utf-16-le")[:(limit - 2) * 2].decode("utf-16-le", errors="ignore") + "…"
+def to_xml(text: str, warning: bool) -> str:
+    """The first sentence becomes the heading."""
+    heading, separator, rest = text.partition(". ")
+    lines = [heading + "." if separator else heading, rest]
+    content = "".join(f"<text>{escape(line)}</text>" for line in lines if line)
+    sound = "" if warning else '<audio silent="true"/>'
+    return f'<toast><visual><binding template="ToastGeneric">{content}</binding></visual>{sound}</toast>'
 
 
 class WindowsNotifier:
@@ -49,114 +56,119 @@ class WindowsNotifier:
         self._messages.put((text, warning))
 
     def close(self):
-        """Take the icon away before the plugin ends. Otherwise it stays until the mouse touches it."""
         if self._thread is not None:
             self._messages.put(None)
             self._thread.join(2)
             self._thread = None
 
     def _run(self):
+        try:
+            _register_app()
+            toasts = Toasts()
+        except Exception:
+            logger.exception("Cannot use Windows notifications")
+            return
         while (message := self._messages.get()) is not None:
             try:
-                if not self._show_burst(message):
-                    return
+                setting = toasts.show(to_xml(*message))
+                logger.info("Sent a notification. Windows says they are %s", SETTINGS.get(setting, setting))
             except Exception:
                 logger.exception("Cannot show a notification")
 
-    def _show_burst(self, message) -> bool:
-        """Show a message and those that follow while the icon is there. False means that it's time to end."""
-        icon = _TrayIcon()
-        try:
-            while True:
-                icon.show(*message)
-                shown_at = time.monotonic()
-                message = None
-                while time.monotonic() - shown_at < SHOW_SECONDS:
-                    icon.handle_window_messages()
-                    if message is None:
-                        try:
-                            message = self._messages.get(timeout=0.1)
-                        except queue.Empty:
-                            continue
-                        if message is None:
-                            return False
-                    if time.monotonic() - shown_at >= MIN_SECONDS_PER_MESSAGE:
-                        break
-                    if self._closing():
-                        return False
-                    time.sleep(0.1)
-                if message is None:
-                    return True
-        finally:
-            icon.close()
 
-    def _closing(self) -> bool:
-        with self._messages.mutex:
-            return None in self._messages.queue
+def _register_app():
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
+        winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
 
 
-class _TrayIcon:
+class Toasts:
+    """The few calls of the Windows Runtime that a notification takes. Use it on one thread only."""
+
+    # position of each method in its interface's table, after the 6 that all interfaces have
+    _MANAGER = "50ac103f-d235-4598-bbef-98fe4d1a3ad4"
+    _CREATE_NOTIFIER = 7
+    _NOTIFIER_SHOW, _NOTIFIER_SETTING = 6, 8
+    _FACTORY = "04124b20-82c6-4229-b109-fd9ed4662b53"
+    _CREATE_TOAST = 6
+    _XML_DOCUMENT = "f7f3a506-1e87-42d6-bcfb-b8c809fa5494"
+    _XML_IO = "6cd0e74e-ee65-4489-9ebf-ca43e87ba637"
+    _LOAD_XML = 6
+
     def __init__(self):
         import ctypes
-        from ctypes import wintypes
+        self._ctypes = ctypes
+        self._pointer = pointer = ctypes.c_void_p
+        # oledll raises OSError for every failed call
+        self._combase = combase = ctypes.OleDLL("combase")
+        combase.WindowsCreateString.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(pointer)]
+        combase.WindowsDeleteString.argtypes = [pointer]
+        combase.RoGetActivationFactory.argtypes = [pointer, ctypes.c_char_p, ctypes.POINTER(pointer)]
+        combase.RoActivateInstance.argtypes = [pointer, ctypes.POINTER(pointer)]
+        combase.RoInitialize(1)  # multithreaded, so that no window messages have to be handled
 
-        class Guid(ctypes.Structure):
-            _fields_ = [("data", ctypes.c_byte * 16)]
+        manager = self.factory("Windows.UI.Notifications.ToastNotificationManager", self._MANAGER)
+        self._notifier = self.get(manager, self._CREATE_NOTIFIER, APP_ID)
+        self.release(manager)
+        self._factory = self.factory("Windows.UI.Notifications.ToastNotification", self._FACTORY)
 
-        class NotifyIconData(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
-                ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON), ("szTip", wintypes.WCHAR * 128),
-                ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD), ("szInfo", wintypes.WCHAR * 256),
-                ("uVersion", wintypes.UINT), ("szInfoTitle", wintypes.WCHAR * 64), ("dwInfoFlags", wintypes.DWORD),
-                ("guidItem", Guid), ("hBalloonIcon", wintypes.HICON),
-            ]
+    def show(self, xml: str) -> int:
+        """Returns whether Windows is set to show it, as listed in SETTINGS."""
+        name = self._string("Windows.Data.Xml.Dom.XmlDocument")
+        instance = self._pointer()
+        try:
+            self._combase.RoActivateInstance(name, self._ctypes.byref(instance))
+        finally:
+            self._combase.WindowsDeleteString(name)
+        loader = self.query(instance, self._XML_IO)
+        self.call(loader, self._LOAD_XML, xml)
+        document = self.query(instance, self._XML_DOCUMENT)
+        toast = self.get(self._factory, self._CREATE_TOAST, document)
+        self.call(self._notifier, self._NOTIFIER_SHOW, toast)
+        setting = self._ctypes.c_int(-1)
+        try:
+            self.call(self._notifier, self._NOTIFIER_SETTING, self._ctypes.byref(setting))
+        except OSError:
+            pass  # Windows doesn't know an app until its first notification has arrived
+        for item in (toast, document, loader, instance):
+            self.release(item)
+        return setting.value
 
-        self._byref = ctypes.byref
-        self._get_last_error = ctypes.get_last_error
-        self._user32 = user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.CreateWindowExW.restype = wintypes.HWND
-        user32.CreateWindowExW.argtypes = [
-            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, *[ctypes.c_int] * 4,
-            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
-        user32.DestroyWindow.argtypes = [wintypes.HWND]
-        user32.LoadIconW.restype = wintypes.HICON
-        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPVOID]
-        user32.PeekMessageW.argtypes = [
-            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
-        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-        user32.DispatchMessageW.restype = ctypes.c_ssize_t
-        self._notify_icon = ctypes.WinDLL("shell32", use_last_error=True).Shell_NotifyIconW
-        self._notify_icon.restype = wintypes.BOOL
-        self._notify_icon.argtypes = [wintypes.DWORD, ctypes.POINTER(NotifyIconData)]
+    def _string(self, text: str):
+        string = self._pointer()
+        self._combase.WindowsCreateString(text, len(text.encode("utf-16-le")) // 2, self._ctypes.byref(string))
+        return string
 
-        self._message = wintypes.MSG()
-        self._added = False
-        # An invisible window, because every icon has to belong to one.
-        self._window = user32.CreateWindowExW(0, "STATIC", TITLE, 0, 0, 0, 0, 0, None, None, None, None)
-        if not self._window:
-            raise OSError(f"CreateWindowExW failed with error {ctypes.get_last_error()}")
-        self._data = NotifyIconData(cbSize=ctypes.sizeof(NotifyIconData), hWnd=self._window, uID=1)
-        self._data.hIcon = user32.LoadIconW(None, _IDI_INFORMATION)
-        self._data.szTip = TITLE
+    def factory(self, class_name: str, interface: str):
+        name, result = self._string(class_name), self._pointer()
+        try:
+            self._combase.RoGetActivationFactory(name, uuid.UUID(interface).bytes_le, self._ctypes.byref(result))
+        finally:
+            self._combase.WindowsDeleteString(name)
+        return result
 
-    def show(self, text: str, warning: bool):
-        self._data.uFlags = _NIF_ICON | _NIF_TIP | _NIF_INFO
-        self._data.szInfoTitle = TITLE
-        self._data.szInfo = shorten(text, 256)
-        self._data.dwInfoFlags = _NIIF_RESPECT_QUIET_TIME | (_NIIF_WARNING if warning else _NIIF_INFO | _NIIF_NOSOUND)
-        if not self._notify_icon(_NIM_MODIFY if self._added else _NIM_ADD, self._byref(self._data)):
-            raise OSError(f"Shell_NotifyIconW failed with error {self._get_last_error()}")
-        self._added = True
+    def call(self, item, method: int, *args):
+        """Call a method by its position. Texts are converted, everything else has to be a pointer."""
+        ctypes, pointer = self._ctypes, self._pointer
+        table = ctypes.cast(item, ctypes.POINTER(ctypes.POINTER(pointer))).contents
+        function = ctypes.WINFUNCTYPE(ctypes.HRESULT, pointer, *[pointer] * len(args))(table[method])
+        strings = {i: self._string(arg) for i, arg in enumerate(args) if isinstance(arg, str)}
+        try:
+            function(item, *(strings[i] if i in strings else ctypes.cast(arg, pointer)
+                             for i, arg in enumerate(args)))
+        finally:
+            for string in strings.values():
+                self._combase.WindowsDeleteString(string)
 
-    def handle_window_messages(self):
-        while self._user32.PeekMessageW(self._byref(self._message), None, 0, 0, _PM_REMOVE):
-            self._user32.DispatchMessageW(self._byref(self._message))
+    def get(self, item, method: int, *args):
+        """Call a method that returns an object."""
+        result = self._pointer()
+        self.call(item, method, *args, self._ctypes.byref(result))
+        return result
 
-    def close(self):
-        if self._added:
-            self._notify_icon(_NIM_DELETE, self._byref(self._data))
-            self._added = False
-        if self._window:
-            self._user32.DestroyWindow(self._window)
-            self._window = None
+    def query(self, item, interface: str):
+        return self.get(item, 0, self._ctypes.c_char_p(uuid.UUID(interface).bytes_le))
+
+    def release(self, item):
+        table = self._ctypes.cast(item, self._ctypes.POINTER(self._ctypes.POINTER(self._pointer))).contents
+        self._ctypes.WINFUNCTYPE(self._ctypes.c_ulong, self._pointer)(table[2])(item)
