@@ -4,6 +4,29 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.6.1-64bit
+
+### Changed for Version 2.6.1-64bit
+
+- **Notifications stay in the notification centre:** They used to disappear for good after 12 seconds, and never arrived there while Do Not Disturb was on. They are now listed as "Steam in GOG Galaxy" instead of "Python".
+- **Blocked notifications:** The plugin log says when Windows' settings or a policy keep notifications from being shown.
+
+---
+
+## Version 2.6.0-64bit
+
+### Added for Version 2.6.0-64bit
+
+- **Windows notifications:** The plugin says when it has signed in and imported your library, when games are added or removed, when the connection to Steam is lost and restored, and when you have to sign in again. Set `notifications = no` in the settings file to switch them off.
+- **Summary after signing in:** Galaxy's sign-in window shows how many games were found and what is ignored. It continues by itself after 10 seconds.
+- **Status file:** `status.txt`, next to `settings.ini`, lists the same messages and a few more in plain English.
+
+### Fixed for Version 2.6.0-64bit
+
+- **Starting Galaxy while offline:** The first sign-in attempt stayed in the queue, so the next one failed after a minute even when the connection was back.
+
+---
+
 ## Version 2.5.1-64bit
 
 ### Fixed for Version 2.5.1-64bit

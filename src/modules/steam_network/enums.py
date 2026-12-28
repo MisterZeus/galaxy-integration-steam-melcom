@@ -17,6 +17,7 @@ from google.protobuf.internal.enum_type_wrapper import EnumTypeWrapper
 DIRNAME = pathlib.Path(os.path.dirname(os.path.realpath(__file__))).as_uri()
 #another constant. the path to "index.html" relative to the current directory.
 WEBPAGE_RELATIVE_PATH = r'/custom_login/index.html'
+SIGNED_IN_PAGE_RELATIVE_PATH = '/custom_login/signed_in.html'
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,16 @@ class QrLoginUri:
     PASSWORD = 'qr_password_finished'
 
     REGEX = '.*/(' + '|'.join((START, APPROVED, PASSWORD)) + ')$'
+
+class SignedInUri:
+    """The page that sums up a finished sign-in, before the window closes."""
+    END = 'signed_in_finished'
+
+    REGEX = '.*/' + END + '$'
+
+    @staticmethod
+    def start(library: str, saved: str) -> str:
+        return DIRNAME + SIGNED_IN_PAGE_RELATIVE_PATH + "?" + urllib.parse.urlencode({"library": library, "saved": saved})
 
 class DisplayUriHelper(enum.Enum):
     LOGIN = 0

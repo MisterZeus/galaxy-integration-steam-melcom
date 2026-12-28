@@ -1,9 +1,11 @@
 import asyncio
+import ctypes
 import hashlib
 import json
 import pathlib
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -15,6 +17,8 @@ import vdf
 import client
 import plugin
 import settings
+import status
+import windows_notification
 from galaxy.api import jsonrpc
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
@@ -246,7 +250,7 @@ class SettingsTest(unittest.TestCase):
     def test_saving_keeps_the_rest_of_the_file(self):
         settings.load_settings()
         self.path.write_text("; my note é\n[steam]\nother = 5\nImport_Demos: no\n", encoding="utf-8-sig")
-        self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+        self.assertTrue(settings.save_import_demos(settings.Settings(import_demos=True)))
         self.assertEqual("; my note é\n[steam]\nother = 5\nimport_demos = yes\n", self.path.read_text(encoding="utf-8"))
         self.assertTrue(settings.load_settings().import_demos)
 
@@ -254,15 +258,91 @@ class SettingsTest(unittest.TestCase):
         for damaged in (None, b"nonsense", b"\xff\xfe\x00", b"[other]\nimport_demos = no\n"):
             if damaged is not None:
                 self.path.write_bytes(damaged)
-            self.assertTrue(settings.save_settings(settings.Settings(import_demos=True)))
+            self.assertTrue(settings.save_import_demos(settings.Settings(import_demos=True)))
             self.assertTrue(settings.load_settings().import_demos)
             self.assertIn("; Also import demos", self.path.read_text())
 
+    def test_file_of_an_older_version_gets_the_new_setting(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("[steam]\n\n; note\nimport_demos = yes")
+        for _ in range(2):
+            self.assertEqual(settings.Settings(import_demos=True, notifications=True), settings.load_settings())
+        text = self.path.read_text()
+        self.assertEqual(1, text.count("notifications = yes"))
+        self.path.write_text(text.replace("notifications = yes", "notifications = no"))
+        self.assertEqual(settings.Settings(import_demos=True, notifications=False), settings.load_settings())
+
+    def test_repairing_keeps_notifications_off(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("nonsense")
+        settings.save_import_demos(settings.Settings(import_demos=True, notifications=False))
+        self.assertEqual(settings.Settings(import_demos=True, notifications=False), settings.load_settings())
+
     def test_unusable_location(self):
         with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
-            self.assertFalse(settings.save_settings(settings.Settings()))
+            self.assertFalse(settings.save_import_demos(settings.Settings()))
         with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
             self.assertEqual(settings.Settings(), settings.load_settings())
+
+
+class StatusTest(unittest.TestCase):
+    def test_texts(self):
+        skipped = {"beta": 1, "config": 9, "demo": 24, "dlc": 1, "music": 25, "tool": 23, "unknown": 8, "video": 2}
+        self.assertEqual("Imported 629 of 722 items. Ignored 24 demos, 1 playtest, 25 soundtracks, 2 videos, "
+                         "23 tools and 18 others.", status.import_text(629, skipped))
+        self.assertEqual("Imported 1 of 1 item.", status.import_text(1, {}))
+        self.assertEqual("Found 1 game to import. Ignoring 1 demo.", status.found_text(1, {"demo": 1}))
+
+    def test_durations(self):
+        for seconds, text in ((0.2, "1 second"), (45, "45 seconds"), (200, "3 minutes"), (3600, "1 hour"),
+                              (3 * 3600 + 61, "3 hours and 1 minute")):
+            self.assertEqual(text, status.duration_text(seconds))
+
+    def test_file_is_kept_short_and_errors_are_harmless(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": folder}):
+            path = status.status_path()
+            path.parent.mkdir(parents=True)
+            path.write_text("old\n" * 2000)
+            status.StatusReporter().started("1")
+            lines = path.read_text().splitlines()
+            self.assertLess(len(lines), 510)
+            self.assertRegex(lines[-1], r"^\d\d:\d\d:\d\d Steam plugin 1 started$")
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": __file__}):
+            status.StatusReporter().started("1")
+
+
+class NotificationTest(unittest.TestCase):
+    def test_xml(self):
+        self.assertEqual(
+            '<toast><visual><binding template="ToastGeneric"><text>Signed in.</text><text>Imported &lt;2&gt; &amp; 3. Bye.'
+            '</text></binding></visual><audio silent="true"/></toast>',
+            windows_notification.to_xml("Signed in. Imported <2> & 3. Bye.", False))
+        self.assertNotIn("audio", windows_notification.to_xml("Lost.", True))
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows")
+    def test_arrives_in_the_notification_centre(self):
+        toasts = windows_notification.Toasts()
+        manager = toasts.factory(
+            "Windows.UI.Notifications.ToastNotificationManager", "7ab93c52-0e48-4750-ba9d-1a4113981847")
+        history = toasts.query(toasts.get(manager, 6), "3bc3d253-2f31-4092-9129-8ad5abf067da")
+
+        def arrived():
+            size = ctypes.c_uint32()
+            toasts.call(toasts.get(history, 7, windows_notification.APP_ID), 7, ctypes.byref(size))
+            return size.value
+
+        before = arrived()
+        notifier = windows_notification.WindowsNotifier()
+        with mock.patch.object(windows_notification.logger, "exception") as failed:
+            notifier.show("Steam connection lost. Retrying about every 20 seconds.", True)
+            notifier.show("Steam connection restored after 3 minutes – é & <b>.")
+            notifier.close()
+        failed.assert_not_called()
+        deadline = time.monotonic() + 10
+        while arrived() < before + 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(before + 2, arrived())
 
 
 class CredentialStorageTest(unittest.TestCase):
