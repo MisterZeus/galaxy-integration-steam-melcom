@@ -100,6 +100,10 @@ Galaxy doesn't let plugins show messages in its main window, so this plugin uses
 
 To switch them off, change `notifications = yes` to `notifications = no` in `settings.ini` (see above) and restart Galaxy. Windows' own Do Not Disturb applies too.
 
+If none appear, look in **Windows Settings -> System -> Notifications** for "Steam in GOG Galaxy". If the settings there are locked, a policy on the computer blocks notifications for all apps.
+
+Windows needs to know the sender's name, so the plugin registers it under `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\MisterZeus.GalaxySteamPlugin`. You can delete that key after removing the plugin.
+
 `status.txt` in the same folder lists all messages with their times, also when notifications are off.
 
 ## ⚠️ Known Limitations
