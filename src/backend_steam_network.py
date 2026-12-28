@@ -2,11 +2,13 @@ import asyncio
 import hashlib
 import logging
 import ssl
+import webbrowser
 from typing import Callable, List, Any, Dict, Union, cast, Optional
 from urllib import parse
 
 from asyncio import Task
 
+from galaxy.api.jsonrpc import ApplicationError
 from galaxy.api.errors import (
     AuthenticationRequired,
     UnknownBackendResponse,
@@ -37,6 +39,7 @@ from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
 from steam_network.games_cache import GamesCache
 from steam_network.local_machine_cache import LocalMachineCache
+from steam_network.qr_login import QrLoginPage
 from steam_network.presence import presence_from_user_info
 from steam_network.protocol.steam_types import ProtoUserInfo  # Imported for user presence updates.
 from steam_network.stats_cache import StatsCache
@@ -53,8 +56,8 @@ from steam_network.w3_hack import (
     does_witcher_3_dlcs_set_resolve_to_GOTY
 )
 
-from steam_network.utils import next_step_response_simple
-from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, TwoFactorMethod
+from steam_network.utils import next_step_response_simple, next_step_response
+from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, QrLoginUri, TwoFactorMethod
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,9 @@ logger = logging.getLogger(__name__)
 GAME_CACHE_IS_READY_TIMEOUT = 90
 GAME_TIMES_TIMEOUT = 60
 AUTH_STEP_TIMEOUT = 60
+QR_LOGIN_TIMEOUT = 10 * 60
+QR_MIN_POLL_INTERVAL = 1
+QR_PAGE_LINGER = 5 # lets the browser tab show that the login worked
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
 STEAMCOMMUNITY_PROFILE_BASE_URL = "https://steamcommunity.com/profiles/"
@@ -121,6 +127,8 @@ class SteamNetworkBackend(BackendInterface):
             lost_authentication,
         )
         self._steam_run_task : Optional[Task[None]] = None
+        self._qr_login_task : Optional[Task[None]] = None
+        self._qr_login_page : Optional[QrLoginPage] = None
 
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
         self._owned_games_parsed : bool = False
@@ -142,6 +150,7 @@ class SteamNetworkBackend(BackendInterface):
             self._persistent_storage_state.modified = True
 
     async def shutdown(self):
+        await self._stop_qr_login()
         await self._websocket_client.close()
         await self._websocket_client.wait_closed()
 
@@ -190,7 +199,6 @@ class SteamNetworkBackend(BackendInterface):
             result = await self._websocket_client.request_auth(mode, AUTH_STEP_TIMEOUT, **params)
         except TimeoutError:
             raise BackendTimeout()
-        logger.info("Login step %s: %r", mode, result)
         return result
 
     def _get_mobile_confirm_kwargs(self, allowed_methods: List[tuple[TwoFactorMethod, str]]):
@@ -210,7 +218,17 @@ class SteamNetworkBackend(BackendInterface):
     async def pass_login_credentials(self, step, credentials: Dict[str, str], cookies):
         end_uri = credentials["end_uri"]
 
-        if (DisplayUriHelper.LOGIN.EndUri() in end_uri):
+        if self._steam_run_task is None or self._steam_run_task.done():
+            await self._start_session() # an earlier attempt ended it
+
+        if end_uri.endswith("/" + QrLoginUri.START):
+            return await self._start_qr_login()
+        elif end_uri.endswith("/" + QrLoginUri.PASSWORD):
+            await self._stop_qr_login()
+            return next_step_response_simple(DisplayUriHelper.LOGIN)
+        elif end_uri.endswith("/" + QrLoginUri.APPROVED):
+            return await self._finish_qr_login()
+        elif (DisplayUriHelper.LOGIN.EndUri() in end_uri):
             return await self._handle_login_finished(credentials)
         elif (DisplayUriHelper.TWO_FACTOR_MAIL.EndUri() in end_uri):
             return await self._handle_steam_guard(credentials, TwoFactorMethod.EmailCode, DisplayUriHelper.TWO_FACTOR_MAIL)
@@ -336,12 +354,81 @@ class SteamNetworkBackend(BackendInterface):
             logger.warning("User Info Cache not initialized after normal login. Unexpected")
             raise UnknownBackendResponse()
 
-    async def authenticate(self, stored_credentials=None):
+    async def _start_session(self):
         if self._steam_run_task is not None:
             # Galaxy asks again after a lost or failed login. The previous session must not get in the way.
             await self._cancel_task(self._steam_run_task)
             await self._websocket_client.disconnect()
         self._steam_run_task = asyncio.create_task(self._websocket_client.run())
+
+    async def _start_qr_login(self) -> NextStep:
+        """Show a QR code in the user's web browser, while Galaxy's window waits for the approval."""
+        await self._stop_qr_login()
+        page = QrLoginPage()
+        try:
+            await page.start()
+        except OSError:
+            logger.exception("Cannot show the QR code")
+            return next_step_response_simple(DisplayUriHelper.LOGIN)
+        self._qr_login_page = page
+        self._qr_login_task = asyncio.create_task(self._run_qr_login(page))
+        return next_step_response(page.window_url, QrLoginUri.REGEX)
+
+    async def _run_qr_login(self, page: QrLoginPage):
+        try:
+            try:
+                opened = await asyncio.get_running_loop().run_in_executor(None, webbrowser.open, page.browser_url)
+            except Exception:
+                logger.exception("Cannot open the web browser")
+                opened = False
+            if not opened:
+                page.browser_did_not_open()
+
+            async with asyncio.timeout(QR_LOGIN_TIMEOUT):
+                while not await self._wait_for_qr_approval(page):
+                    pass # the code expired or was refused, so show a new one
+            page.show_approved()
+        except TimeoutError:
+            page.show_failure("Nobody scanned the code in time.")
+        except ApplicationError as error:
+            logger.warning("QR login failed: %r", error)
+            page.show_failure("Steam didn't answer.")
+        except Exception:
+            logger.exception("QR login failed")
+            page.show_failure("Something went wrong.")
+
+    async def _wait_for_qr_approval(self, page: QrLoginPage) -> bool:
+        await self._request_auth(AuthCall.QR_BEGIN)
+        while True:
+            login = self._websocket_client.qr_login
+            page.show_code(login.challenge_url, login.scanned)
+            await asyncio.sleep(max(login.interval, QR_MIN_POLL_INTERVAL))
+            result = await self._request_auth(AuthCall.QR_POLL)
+            if result == UserActionRequired.NoActionConfirmToken:
+                return True
+            if result == UserActionRequired.TwoFactorExpired:
+                return False
+
+    async def _finish_qr_login(self) -> Union[NextStep, Authentication]:
+        if not self._user_info_cache.is_initialized():
+            await self._stop_qr_login()
+            return next_step_response_simple(DisplayUriHelper.LOGIN)
+        authentication = await self._finish_auth_process()
+        if self._qr_login_page is not None:
+            asyncio.get_running_loop().call_later(QR_PAGE_LINGER, self._qr_login_page.close)
+        return authentication
+
+    async def _stop_qr_login(self):
+        if self._qr_login_task is not None:
+            await self._cancel_task(self._qr_login_task)
+            self._qr_login_task = None
+        if self._qr_login_page is not None:
+            self._qr_login_page.close()
+            self._qr_login_page = None
+
+    async def authenticate(self, stored_credentials=None):
+        await self._stop_qr_login()
+        await self._start_session()
         if stored_credentials is None:
             return next_step_response_simple(DisplayUriHelper.LOGIN)
         else:

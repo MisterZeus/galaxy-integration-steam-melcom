@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import pathlib
 import sys
@@ -15,9 +16,16 @@ import client
 import plugin
 from galaxy.api.errors import BackendNotAvailable, NetworkError
 from http_client import HttpClient
-from steam_network import secure_credential_storage
+from steam_network import qr_code, secure_credential_storage
 from steam_network.appinfo import parse_app_info
 from steam_network.games_cache import GamesCache
+from steam_network.qr_login import QrLoginPage
+
+KNOWN_QR_CODES = {
+    'https://s.team/q/1/12345678901234567890': (29, 'f817921cab5d05a8'),
+    'a': (21, '0b2a5ded825360b8'),
+    "https://s.team/" + "0123456789" * 14: (53, 'd634e940273e8cea'),
+}
 
 
 def steam_license(package_id, shared=False, change_number=1):
@@ -46,6 +54,54 @@ class AppInfoTest(unittest.TestCase):
 
     def test_unquoted_text_uses_full_parser(self):
         self.assertEqual("Quake", parse_app_info("appinfo\n{\ncommon\n{\nname Quake\ntype game\n}\n}\n").title)
+
+
+class QrCodeTest(unittest.TestCase):
+    def test_known_codes(self):
+        # Checked with OpenCV's QR code reader when they were added.
+        for text, expected in KNOWN_QR_CODES.items():
+            matrix = qr_code.encode(text)
+            packed = "\n".join("".join("#" if dark else "." for dark in row) for row in matrix)
+            self.assertEqual(expected, (len(matrix), hashlib.sha256(packed.encode()).hexdigest()[:16]))
+
+    def test_too_long(self):
+        with self.assertRaises(ValueError):
+            qr_code.encode("x" * 214)
+
+
+class QrLoginPageTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.page = QrLoginPage()
+        await self.page.start()
+        self.addCleanup(self.page.close)
+        self.host, self.secret = self.page.browser_url.split("/")[2:4]
+
+    async def get(self, path, host=None, method="GET"):
+        reader, writer = await asyncio.open_connection(*self.host.split(":"))
+        writer.write(f"{method} {path} HTTP/1.1\r\nHost: {host or self.host}\r\n\r\n".encode())
+        response = await reader.read()
+        writer.close()
+        head, _, body = response.partition(b"\r\n\r\n")
+        return int(head.split()[1]), body.decode()
+
+    async def test_status(self):
+        self.page.show_code("https://s.team/q/1/1")
+        status, body = await self.get(f"/{self.secret}/status")
+        self.assertEqual((200, "waiting"), (status, json.loads(body)["state"]))
+        self.assertTrue(json.loads(body)["code"].startswith("<svg"))
+        self.page.show_approved()
+        self.assertEqual("", json.loads((await self.get(f"/{self.secret}/status"))[1])["code"])
+
+    async def test_pages(self):
+        for name in ("browser", "window"):
+            self.assertIn(f'class="{name}"', (await self.get(f"/{self.secret}/{name}"))[1])
+
+    async def test_refuses_strangers(self):
+        self.assertEqual(404, (await self.get("/"))[0])
+        self.assertEqual(404, (await self.get("/guess/status"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/status", host="evil.example"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/status", method="POST"))[0])
+        self.assertEqual(404, (await self.get(f"/{self.secret}/../page.html"))[0])
 
 
 class GamesCacheTest(unittest.IsolatedAsyncioTestCase):

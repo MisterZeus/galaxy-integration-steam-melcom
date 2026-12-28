@@ -32,6 +32,9 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         # DPAPI has its own test, which needs Windows
         self.enterContext(mock.patch.object(secure_credential_storage, "_dpapi", lambda _, data: data[::-1]))
         self.enterContext(mock.patch.object(websocket_client, "RECONNECT_INTERVAL_SECONDS", 0.05))
+        self.enterContext(mock.patch.object(backend_steam_network, "QR_MIN_POLL_INTERVAL", 0.01))
+        self.open_browser = self.enterContext(mock.patch.object(
+            backend_steam_network.webbrowser, "open", return_value=True))
         self.addAsyncCleanup(self.stop)
 
     async def stop(self):
@@ -70,6 +73,13 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         backend.tick()
         return backend
 
+    async def start_qr_login(self):
+        backend = self.start()
+        step = await backend.authenticate()
+        self.assertRegex("file:///qr_start_finished", step.auth_params["end_uri_regex"])
+        step = await backend.pass_login_credentials("", {"end_uri": "file:///qr_start_finished"}, [])
+        return backend, step.auth_params
+
     async def restart(self):
         await self.stop()
         self.steam.forget_requests()
@@ -100,6 +110,60 @@ class SteamSessionTest(unittest.IsolatedAsyncioTestCase):
         first = await backend.get_game_library_settings("100", settings)
         second = await backend.get_game_library_settings("110", settings)
         self.assertEqual((["Favourites"], False, [], True), (first.tags, first.hidden, second.tags, second.hidden))
+
+    async def test_qr_login(self):
+        self.steam.qr_answers = ["waiting", "renewed", "scanned", "approved"]
+        backend, step = await self.start_qr_login()
+        page = backend._qr_login_page
+        await eventually(lambda: page._status["state"] == "approved")
+        self.open_browser.assert_called_once_with(page.browser_url)
+        self.assertEqual("https://s.team/q/1/1000000000000000002", page._challenge_url)
+
+        end_uri = step["start_uri"].replace("/window", "/qr_approved_finished")
+        self.assertRegex(end_uri, step["end_uri_regex"])
+        self.assertNotRegex(step["start_uri"], step["end_uri_regex"])
+        result = await backend.pass_login_credentials("", {"end_uri": end_uri}, [])
+        self.assertEqual(Authentication(str(STEAM_ID), USER), result)
+        self.assertEqual(2, len(await backend.get_owned_games()))
+        backend.tick()
+        await self.restart()
+
+    async def test_expired_qr_code_is_replaced(self):
+        self.steam.qr_answers = ["expired", "expired", "approved"]
+        backend, _ = await self.start_qr_login()
+        await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+        self.assertEqual(3, self.steam.qr_codes)
+
+    async def test_qr_login_survives_dropped_connection(self):
+        backend, _ = await self.start_qr_login()
+        await eventually(lambda: backend._qr_login_page._status["state"] == "waiting")
+        self.steam.drop_connections()
+        self.steam.qr_answers = ["approved"]
+        await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+
+    async def test_password_instead_of_qr_code(self):
+        backend, _ = await self.start_qr_login()
+        page = backend._qr_login_page
+        step = await backend.pass_login_credentials("", {"end_uri": "http://x/qr_password_finished"}, [])
+        self.assertIn("view=login", step.auth_params["start_uri"])
+        self.assertIsNone(page._server)
+        self.steam.qr_codes = 0
+        step = await backend.pass_login_credentials("", {
+            "end_uri": "x/login_finished?" + urlencode({"username": USER, "password": PASSWORD})}, [])
+        self.assertIn("steamauthenticator", step.auth_params["start_uri"])
+
+    async def test_nobody_scans_and_then_tries_again(self):
+        with mock.patch.object(backend_steam_network, "QR_LOGIN_TIMEOUT", 0.2):
+            backend, _ = await self.start_qr_login()
+            await eventually(lambda: backend._qr_login_page._status["state"] == "failed")
+        self.steam.qr_answers = ["approved"]
+        await backend.pass_login_credentials("", {"end_uri": "http://x/qr_start_finished"}, [])
+        await eventually(lambda: backend._qr_login_page._status["state"] == "approved")
+
+    async def test_window_shows_code_when_browser_does_not_open(self):
+        self.open_browser.return_value = False
+        backend, _ = await self.start_qr_login()
+        await eventually(lambda: not backend._qr_login_page._status["browser_opened"])
 
     async def test_restart_uses_saved_login_and_library(self):
         await (await self.log_in()).get_owned_games()

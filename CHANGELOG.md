@@ -4,6 +4,14 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.3.0-64bit
+
+### Added for Version 2.3.0-64bit
+
+- **Sign in with a QR code:** Choose "Sign in with a QR code" in the Steam sign-in window. The code opens in your web browser, and you scan and approve it with the Steam app on your phone. No password is entered on the computer. If the browser doesn't open, the code appears in Galaxy's window. Signing in with a password still works.
+
+---
+
 ## Version 2.2.0-64bit
 
 First version of this fork. **You need to sign in to Steam once more after updating from 2.1.12 or earlier.**

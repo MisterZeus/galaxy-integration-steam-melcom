@@ -21,6 +21,7 @@ The steps below are for Windows. Dependencies are bundled; no separate Python in
 * Syncs game time
 * Detects locally installed Steam games
 * Launches, installs, and uninstalls games through Steam
+* Lets you sign in with a QR code and the Steam app instead of a password
 * Logs in again by itself after a lost connection
 * Protects your saved Steam login with Windows' own encryption
 
@@ -61,6 +62,14 @@ For the first synchronization after installing or updating the plugin:
 5. Wait until the synchronization has finished.
 
 Achievements and play times arrive game by game in the background, most recently played games first. The first synchronization takes longest: later ones only ask Steam about games you have played since. A game that Steam doesn't answer for is tried three times, and again at the next synchronization.
+
+### Signing in with a QR Code
+
+1. Choose **Sign in with a QR code** in the Steam sign-in window. The code opens in your web browser. **Show the code here** shows it in Galaxy's window instead.
+2. Open the Steam app on your phone, tap the Steam Guard shield and scan the code.
+3. Approve the sign-in. It is listed as "(GOG Galaxy)" with your computer's name.
+
+The page comes from the plugin itself and can only be opened on your computer. You can end the plugin's access at any time by removing that device in Steam's account settings.
 
 ## ⚠️ Known Limitations
 

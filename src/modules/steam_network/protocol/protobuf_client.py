@@ -33,6 +33,8 @@ from .messages.steammessages_clientserver_login_pb2 import (
 from .messages.steammessages_auth_pb2 import (
     CAuthentication_BeginAuthSessionViaCredentials_Request,
     CAuthentication_BeginAuthSessionViaCredentials_Response,
+    CAuthentication_BeginAuthSessionViaQR_Request,
+    CAuthentication_BeginAuthSessionViaQR_Response,
     CAuthentication_GetPasswordRSAPublicKey_Request,
     CAuthentication_GetPasswordRSAPublicKey_Response,
     CAuthentication_PollAuthSessionStatus_Request,
@@ -95,6 +97,7 @@ GET_LAST_PLAYED_TIMES = 'Player.ClientGetLastPlayedTimes#1'
 CLOUD_CONFIG_DOWNLOAD = 'CloudConfigStore.Download#1'
 REQUEST_FRIEND_PERSONA_STATES = "Chat.RequestFriendPersonaStates#1"
 GET_RSA_KEY = "Authentication.GetPasswordRSAPublicKey#1"
+LOGIN_QR = "Authentication.BeginAuthSessionViaQR#1"
 LOGIN_CREDENTIALS = "Authentication.BeginAuthSessionViaCredentials#1"
 UPDATE_TWO_FACTOR = "Authentication.UpdateAuthSessionWithSteamGuardCode#1"
 CHECK_AUTHENTICATION_STATUS = "Authentication.PollAuthSessionStatus#1"
@@ -119,6 +122,7 @@ class ProtobufClient:
         #new auth flow
         self.rsa_handler:                   Optional[Callable[[EResult, int, int, int], Awaitable[None]]] = None
         self.login_handler:                 Optional[Callable[[EResult,CAuthentication_BeginAuthSessionViaCredentials_Response], Awaitable[None]]] = None
+        self.qr_login_handler:              Optional[Callable[[EResult, CAuthentication_BeginAuthSessionViaQR_Response], Awaitable[None]]] = None
         self.two_factor_update_handler:     Optional[Callable[[EResult, str], Awaitable[None]]] = None
         self.poll_status_handler:           Optional[Callable[[EResult, CAuthentication_PollAuthSessionStatus_Response], Awaitable[None]]] = None
         #old auth flow. Used to confirm login and repeat logins using the refresh token.
@@ -341,6 +345,26 @@ class ProtobufClient:
             await self.login_handler(result, message)
         else:
             logger.warning("NO LOGIN HANDLER SET!")
+
+    async def log_on_qr(self, os_value: int):
+        """Ask for a QR code that signs this device in once the user scans and approves it in the Steam app."""
+        friendly_name: str = sock.gethostname() + " (GOG Galaxy)"
+
+        message = CAuthentication_BeginAuthSessionViaQR_Request()
+        message.website_id = "Client"
+        message.device_friendly_name = friendly_name
+        message.platform_type = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient
+        message.device_details.device_friendly_name = friendly_name
+        message.device_details.os_type = os_value if os_value >= 0 else 0
+        message.device_details.platform_type = EAuthTokenPlatformType.k_EAuthTokenPlatformType_SteamClient
+
+        await self._send_service_method_with_name(message, LOGIN_QR)
+
+    async def _process_qr_login(self, result, body):
+        message = CAuthentication_BeginAuthSessionViaQR_Response()
+        message.ParseFromString(body)
+        if self.qr_login_handler is not None:
+            await self.qr_login_handler(result, message)
 
     async def update_steamguard_data(self, client_id: int, steam_id:int, code:str, code_type:EAuthSessionGuardType):
         message = CAuthentication_UpdateAuthSessionWithSteamGuardCode_Request()
@@ -975,6 +999,8 @@ class ProtobufClient:
             await self._process_rsa(eresult, body)
         elif target_job_name == LOGIN_CREDENTIALS:
             await self._process_login(eresult, body)
+        elif target_job_name == LOGIN_QR:
+            await self._process_qr_login(eresult, body)
         elif target_job_name == UPDATE_TWO_FACTOR:
             await self._process_steamguard_update(eresult, body)
         elif target_job_name == CHECK_AUTHENTICATION_STATUS:

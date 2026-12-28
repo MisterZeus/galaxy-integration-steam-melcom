@@ -175,3 +175,9 @@ body.windows::-webkit-resizer {
     text-transform: uppercase;
     margin-left: 40px;
 }
+
+.qr-login {
+    margin: 20px 0 15px;
+    font-size: 13px;
+    text-align: center;
+}
